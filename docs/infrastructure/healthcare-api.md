@@ -10,7 +10,7 @@ This document details the configuration of the **Google Cloud Healthcare API FHI
 
 The interoperability layer uses a hierarchical structure in Google Cloud:
 
-1. **Dataset** (`hwb-dataset`): Top-level container in `us-central1` for data residency compliance.
+1. **Dataset** (`hwb-dataset`): Top-level container in `us-central1` (Iowa, United States). The patient records in the FHIR Store are stored in that region. Whether this region meets Colombian data-transfer rules is under legal review (see the [DPG checklist](../compliance/dpg-checklist.md), indicator 7).
 2. **FHIR Store** (`hwb-fhir-store`): R4-compliant store that receives document bundles via POST.
 3. **Authentication**: GCP Application Default Credentials with `roles/healthcare.fhirStoreEditor` scope.
 

@@ -157,7 +157,9 @@ This project is released with a [Contributor Code of Conduct](CODE_OF_CONDUCT.md
 
 ---
 
-## License
+## Ownership and License
+
+Health Without Borders is owned and maintained by **guane emerging technologies**, which holds the copyright of the source code and the "Health Without Borders" and "HWB" marks (see [PROJECT_CHARTER.md](PROJECT_CHARTER.md#5-trademarks)).
 
 This project's source code is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
 
