@@ -312,3 +312,12 @@ def test_stats_rejects_out_of_range_dates(client, db_session, query):
 
     assert response.status_code == 422
     assert "between 1900-01-01 and 2100-12-31" in response.json()["detail"]
+
+
+def test_scan_uid_filter_leaves_a_non_text_message_alone():
+    """logging accepts any object as the message; only text is rewritten."""
+    message = {"event": "startup"}
+    record = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, message, None, None)
+
+    assert ScanUidAccessFilter().filter(record) is True
+    assert record.msg is message

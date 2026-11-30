@@ -432,9 +432,8 @@ def _merge_items_by_key(
 
     server_by_key: Dict[str, Dict[str, Any]] = {}
     for item in server_items:
-        k = item.get(key)
-        if k:
-            server_by_key.setdefault(k, item)
+        # _assign_missing_keys above gave every item a key.
+        server_by_key.setdefault(item[key], item)
     server_keys: Set[str] = set(server_by_key)
 
     # Start with all server items to guarantee nothing is lost

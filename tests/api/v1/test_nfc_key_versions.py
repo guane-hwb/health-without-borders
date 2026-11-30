@@ -462,3 +462,23 @@ class TestPoisoning:
         # ...but the real version 0 sightings inside the window still veto it.
         # Counted by latest sighting, version 0 would have been listed here.
         assert body["retirable_versions"] == []
+
+
+def test_last_seen_keeps_the_newest_sighting_of_a_version(client, clinician, admin):
+    """Two chips on one version: an older sighting reported later does not
+    move last_seen_at back."""
+    newer = _entry("uid-a", 1, days_ago=1)
+    older = _entry("uid-b", 1, days_ago=5)
+    client.post(SYNC_URL, json={"entries": [newer]}, headers=_auth(clinician))
+    client.post(SYNC_URL, json={"entries": [older]}, headers=_auth(clinician))
+
+    body = client.get(USAGE_URL, headers=_auth(admin)).json()
+
+    counts = {(c["key_version"], c["device_role"]): c for c in body["counts"]}
+    bucket = counts[(1, "patient")]
+    assert bucket["devices"] == 2
+    # SQLite hands the time back without its zone; compare the UTC wall clock.
+    last_seen = datetime.fromisoformat(bucket["last_seen_at"].replace("Z", "+00:00"))
+    assert last_seen.replace(tzinfo=None) == (
+        datetime.fromisoformat(newer["observed_at"]).replace(tzinfo=None)
+    )

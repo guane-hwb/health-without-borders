@@ -1813,3 +1813,15 @@ def test_sync_unexpected_error_returns_500(client: TestClient):
     assert response.status_code == 500
     assert response.json()["detail"] == "Internal Server Error processing patient data."
     assert "exploded" not in response.text
+
+
+def test_rate_limit_ignores_a_blank_forwarded_header():
+    """A header with only commas and spaces names nobody: use the connection."""
+    from unittest.mock import MagicMock
+
+    from app.core.rate_limit import _get_real_client_ip
+
+    request = MagicMock()
+    request.headers = {"x-forwarded-for": " , ,"}
+    request.client.host = "10.1.2.3"
+    assert _get_real_client_ip(request) == "10.1.2.3"

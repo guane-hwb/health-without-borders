@@ -431,6 +431,30 @@ class TestLogout:
 # Tests: Protected endpoint behaviour with JWT
 # ---------------------------------------------------------------------------
 
+    def test_logout_ignores_a_non_refresh_token_in_the_body(
+        self, client: TestClient, db_session
+    ):
+        """
+        Only a refresh token is revoked from the body: an access token sent
+        there by mistake (here, another session's) is left alone.
+        """
+        tokens = self._setup_and_login(client, db_session)
+        other = _login(client, email="admin-logout@hwb.org", password="SecurePass123").json()
+
+        response = client.post(
+            "/api/v1/logout",
+            headers={"Authorization": f"Bearer {tokens['access_token']}"},
+            json={"refresh_token": other["access_token"]},
+        )
+        assert response.status_code == 204
+
+        response = client.get(
+            "/api/v1/users/",
+            headers={"Authorization": f"Bearer {other['access_token']}"},
+        )
+        assert response.status_code == 200
+
+
 class TestJWTProtection:
     def _get_token(self, client: TestClient, db_session, role: UserRole = UserRole.org_admin) -> str:
         org = _create_org(db_session)

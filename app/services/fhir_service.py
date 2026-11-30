@@ -453,7 +453,10 @@ def _country_coding(code: Optional[str], *, field: str) -> Optional[Dict[str, An
 
     coding: Dict[str, Any] = {"system": SYSTEM_COUNTRY, "code": numeric}
     display = iso3166.display_for(numeric)
-    if display:
+    # Always true today: to_numeric only returns codes of the table, and every
+    # one has a name (test_every_country_has_a_display_name). Kept so a nameless
+    # row added later gives no empty display.
+    if display:  # pragma: no branch
         coding["display"] = display
     return coding
 
@@ -1255,7 +1258,8 @@ def build_rda_consulta(patient: PatientFullRecord,
         org_id = _provider_id(visit.provider)
         entries.append({"resource": _build_organization_ips(visit.provider)})
         loc_resource = _build_location(visit.provider)
-        if loc_resource:
+        # Always true: _build_location only returns None without a provider.
+        if loc_resource:  # pragma: no branch
             location_id = loc_resource["id"]
             # Location added after Encounter below
 

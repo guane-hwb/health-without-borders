@@ -1054,3 +1054,31 @@ def test_sightings_of_a_revoked_version_still_count(with_kek, db_session):
     _revoke_v0_after_rotating(db_session)
 
     assert _known_key_versions(db_session) == {0, 1}
+
+
+def test_revocation_leaves_a_pointer_another_instance_already_moved(
+    with_kek, db_session, monkeypatch
+):
+    """
+    The pointer only advances if it still names the revoked version: when
+    another instance moved it first, that move stands and no "rotated"
+    event is logged for this one.
+    """
+    insert_key = nfc_key_service._insert_key
+
+    def _insert_and_lose_the_race(db, wrapper, *, version, material):
+        insert_key(db, wrapper, version=version, material=material)
+        db.query(NfcKeyringState).filter(NfcKeyringState.id == 1).update(
+            {"current_version": 7}, synchronize_session=False
+        )
+
+    monkeypatch.setattr(nfc_key_service, "_insert_key", _insert_and_lose_the_race)
+
+    summary = nfc_key_service.revoke_version(db_session, 0, actor_id=None, reason="leaked")
+
+    assert summary["was_current"] is True
+    state = db_session.query(NfcKeyringState).filter(NfcKeyringState.id == 1).one()
+    assert state.current_version == 7
+    actions = [e.action for e in db_session.query(NfcKeyEvent).all()]
+    assert "revoked" in actions and "generated" in actions
+    assert "rotated" not in actions

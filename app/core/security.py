@@ -311,14 +311,14 @@ def _resolve_keyring(db: Optional[Any]) -> tuple[dict[int, str], Optional[int]]:
     if db is not None or kek_mode:
         from app.services.nfc_key_service import last_known_keyring, load_keyring
 
-        try:
-            stored = load_keyring(db) if db is not None else None
-            if stored is not None:
-                return stored["keys"], stored["current"]
-        except Exception:
-            # Never let a keyring lookup break authentication.
-            logger.error("Could not read the NFC keyring from the database.")
-            if db is not None:
+        if db is not None:
+            try:
+                stored = load_keyring(db)
+                if stored is not None:
+                    return stored["keys"], stored["current"]
+            except Exception:
+                # Never let a keyring lookup break authentication.
+                logger.error("Could not read the NFC keyring from the database.")
                 db.rollback()
         if kek_mode:
             fallback = last_known_keyring()
