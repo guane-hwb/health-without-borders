@@ -1033,3 +1033,85 @@ class TestConvertToFhirRda:
         )
         assert len(bundles) == 1  # Only RDA-Paciente (no new visits)
         assert new_ids == []
+
+
+
+# ============================================================================
+# Optional parts of a visit and an address
+# ============================================================================
+
+def _resource_types(bundle):
+    return [e["resource"]["resourceType"] for e in bundle["entry"]]
+
+
+def test_visit_without_practitioner_has_no_practitioner_resource():
+    visit = _make_visit(with_practitioner=False)
+    bundle = build_rda_consulta(_make_patient(visit_override=visit), visit)
+
+    assert "Practitioner" not in _resource_types(bundle)
+    encounter = next(e["resource"] for e in bundle["entry"]
+                     if e["resource"]["resourceType"] == "Encounter")
+    assert "participant" not in encounter
+
+
+def test_visit_without_diagnoses_leaves_the_encounter_without_them():
+    """FHIR forbids empty arrays: no diagnosis means no Encounter.diagnosis."""
+    visit = _make_visit(with_diagnosis=False)
+    bundle = build_rda_consulta(_make_patient(visit_override=visit), visit)
+
+    encounter = next(e["resource"] for e in bundle["entry"]
+                     if e["resource"]["resourceType"] == "Encounter")
+    assert "diagnosis" not in encounter
+    assert "Condition" not in _resource_types(bundle)
+
+
+def test_payer_without_code_gives_an_empty_payer_section():
+    visit = _make_visit()
+    visit.payer = PayerInfo(name="EPS sin código")
+    bundle = build_rda_consulta(_make_patient(visit_override=visit), visit)
+
+    composition = bundle["entry"][0]["resource"]
+    payer_section = next(s for s in composition["section"] if s["code"]["coding"][0]["code"] == "48768-6")
+    assert "entry" not in payer_section or payer_section["entry"] == []
+    orgs = [e["resource"] for e in bundle["entry"] if e["resource"]["resourceType"] == "Organization"]
+    assert all("EPS" not in (o.get("name") or "") for o in orgs)
+
+
+def test_address_without_state_has_no_state():
+    patient = _make_patient()
+    patient.patientInfo.address.state = None
+
+    address = _build_patient_resource(patient)["address"][0]
+
+    assert "state" not in address
+    assert address["city"] == "Cúcuta"
+
+
+def test_fullurl_rewrite_keeps_existing_urls_and_unknown_references():
+    """An entry without id keeps the fullUrl it has; a #ref to nothing stays."""
+    bundle = {
+        "entry": [
+            {"fullUrl": "urn:uuid:given", "resource": {"resourceType": "Basic"}},
+            {"resource": {"resourceType": "Patient", "id": "Patient-0"}},
+            {"resource": {
+                "resourceType": "Observation",
+                "id": "Obs-0",
+                "subject": {"reference": "#Patient-0"},
+                "focus": [{"reference": "#Missing-0"}],
+            }},
+        ]
+    }
+
+    result = _assign_fullurls_and_rewrite_refs(bundle)
+
+    assert result["entry"][0]["fullUrl"] == "urn:uuid:given"
+    observation = result["entry"][2]["resource"]
+    assert observation["subject"]["reference"] == result["entry"][1]["fullUrl"]
+    assert observation["focus"][0]["reference"] == "#Missing-0"
+
+
+def test_every_country_has_a_display_name():
+    """_country_coding relies on it to always send Coding.display."""
+    from app.services import iso3166
+
+    assert all(name for _, _, _, name in iso3166._COUNTRIES)

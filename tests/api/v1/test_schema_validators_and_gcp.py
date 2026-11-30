@@ -153,6 +153,24 @@ class TestGCPErrorSanitization:
 
     @patch("app.services.fhir.gcp.requests.Session.post")
     @patch("app.services.fhir.gcp.google.auth.default")
+    def test_connection_error_has_no_status(self, mock_auth, mock_post):
+        """A network failure carries no HTTP response: only its class is logged."""
+        mock_creds = MagicMock()
+        mock_creds.token = "fake-token"
+        mock_auth.return_value = (mock_creds, "test-project")
+
+        import requests as req_lib
+        mock_post.side_effect = req_lib.exceptions.ConnectionError("host unreachable")
+
+        result = self._make_backend().send_bundle({"resourceType": "Bundle"})
+
+        assert result == {
+            "status": "error",
+            "error": "GCP Healthcare API error: ConnectionError",
+        }
+
+    @patch("app.services.fhir.gcp.requests.Session.post")
+    @patch("app.services.fhir.gcp.google.auth.default")
     def test_success_returns_response(self, mock_auth, mock_post):
         """Successful bundle submission returns the GCP response."""
         mock_creds = MagicMock()
@@ -249,3 +267,30 @@ def test_gemini_client_has_a_timeout(monkeypatch):
         gemini.GeminiMedicalCodingService("model", project_id="p")
 
     assert client_cls.call_args.kwargs["http_options"].timeout == 12500
+
+
+# ============================================================================
+# PatientFullRecord — derived ids for items that arrive without one
+# ============================================================================
+
+def test_items_with_an_id_keep_it_next_to_ones_that_get_a_derived_id():
+    """Only the visit without an identifier gets one; the other keeps its own."""
+    from copy import deepcopy
+
+    from app.schemas.patient import PatientFullRecord
+    from tests.api.v1.test_patients import MOCK_PATIENT_WITH_VISIT, VISIT_1
+
+    payload = deepcopy(MOCK_PATIENT_WITH_VISIT)
+    without_id = deepcopy(VISIT_1)
+    without_id.pop("encounterIdentifier")
+    without_id["startDateTime"] = "2026-02-01T09:00:00"
+    payload["medicalHistory"] = [deepcopy(VISIT_1), without_id]
+
+    first = PatientFullRecord.model_validate(deepcopy(payload))
+    again = PatientFullRecord.model_validate(deepcopy(payload))
+
+    ids = [v.encounterIdentifier for v in first.medicalHistory]
+    assert ids[0] == VISIT_1["encounterIdentifier"]
+    assert ids[1] and ids[1] != ids[0]
+    # Derived, not random: the same request gives the same id.
+    assert [v.encounterIdentifier for v in again.medicalHistory] == ids

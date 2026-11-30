@@ -313,3 +313,21 @@ def test_a_token_without_subject_belongs_to_nobody(db_session):
     from app.api.deps import user_for_token
 
     assert user_for_token(db_session, {"type": "access"}) is None
+
+
+@pytest.mark.parametrize("issued_offset, expected", [(-60, False), (60, True)])
+def test_legacy_email_token_checks_an_aware_creation_time(monkeypatch, issued_offset, expected):
+    """
+    PostgreSQL returns created_at with its time zone (SQLite, naive): the
+    comparison with the token's iat works the same with both.
+    """
+    from types import SimpleNamespace
+
+    from app.api import deps
+
+    created = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
+    user = SimpleNamespace(created_at=created)
+    monkeypatch.setattr(deps, "find_user_by_email", lambda db, email: user)
+    payload = {"sub": "legacy@hwb.org", "iat": int(created.timestamp()) + issued_offset}
+
+    assert (deps.user_for_token(None, payload) is user) is expected

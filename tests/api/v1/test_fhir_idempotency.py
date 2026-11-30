@@ -305,3 +305,26 @@ def test_bundles_are_decided_from_what_the_claim_reads(client, db_session, store
 
     assert response.json()["fhir_status"] == "success"
     assert CONSULTA not in [_kind(b) for b in store.bundles]
+
+
+def test_recording_a_delivery_without_release_keeps_the_claim(client, db_session, store):
+    """The claim is only given back when asked; recording keeps it taken."""
+    patient = _stored_patient(client, db_session, store)
+    now = datetime.now(timezone.utc)
+    claim_fhir_delivery(db_session, patient.id, now)
+
+    record_fhir_delivery(db_session, patient.id, ["enc-late"], None)
+
+    db_session.refresh(patient)
+    assert patient.fhir_delivery_claimed_until is not None
+    assert "enc-late" in patient.synced_encounter_ids
+    assert claim_fhir_delivery(db_session, patient.id, now + timedelta(seconds=5)) is None
+
+
+def test_identity_check_tolerates_a_record_without_json(db_session):
+    """A row whose full_record_json is NULL still has its first name to match."""
+    from app.services.patient_service import _stored_given_names
+
+    patient = Patient(first_name="Lucía", full_record_json=None)
+
+    assert _stored_given_names(patient) == ("Lucía", None)

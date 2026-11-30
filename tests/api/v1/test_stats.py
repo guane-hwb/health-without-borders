@@ -10,7 +10,7 @@ is what the service must cope with in the test environment.
 """
 
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -756,3 +756,39 @@ def test_statistics_read_only_the_lists_they_count(db_session, monkeypatch):
 
     assert seen == [{"allergies": [{"allergen": "Mani"}], "vaccinationRecord": [],
                      "medicalHistory": []}]
+
+
+
+def test_doses_and_visits_without_ids_or_names_still_count(db_session: Session):
+    """
+    Old records carry no vaccinationId, encounterIdentifier or vaccineName:
+    they are counted, just not deduplicated or named.
+    """
+    org = _org(db_session, "Org A")
+    dose = _dose("2026-06-02", name="")
+    dose.pop("vaccinationId")
+    visit = _encounter("2026-06-03T10:00:00")
+    visit.pop("encounterIdentifier")
+    _patient(
+        db_session,
+        org,
+        created_at=_utc(2026, 6, 1),
+        record={"vaccinationRecord": [dose, dict(dose)], "medicalHistory": [visit, dict(visit)]},
+    )
+
+    result = build_overview(db_session, organization_id=org.id, now=_now(2026, 7, 9))
+
+    assert result.totals.vaccine_doses == 2
+    assert result.totals.encounters == 2
+    by_code = {v.code: v for v in result.vaccines}
+    assert by_code["141"].count == 2
+
+
+def test_server_timestamp_helper_accepts_an_aware_value():
+    """PostgreSQL returns created_at with its zone; it is converted, not relabelled."""
+    from app.services import stats_service
+
+    bogota = timezone(timedelta(hours=-5))
+    late_utc = datetime(2026, 6, 2, 3, 0, tzinfo=timezone.utc)
+
+    assert stats_service._server_date(late_utc, bogota) == date(2026, 6, 1)

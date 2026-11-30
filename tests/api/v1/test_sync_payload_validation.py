@@ -349,3 +349,53 @@ def test_validation_errors_do_not_echo_the_payload(client):
     error = response.json()["detail"][0]
     assert set(error) == {"type", "loc", "msg"}
     assert MOCK_PATIENT_PAYLOAD["patientInfo"]["firstName"] not in response.text
+
+
+@pytest.mark.anyio
+async def test_non_body_messages_pass_through_the_limit():
+    """A client disconnect is not a body chunk: it reaches the app as is."""
+    seen = []
+
+    async def app_reading(scope, receive, send):
+        seen.append(await receive())
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        raise AssertionError("nothing should be sent")
+
+    middleware = BodySizeLimitMiddleware(app_reading)
+    await middleware({"type": "http", "path": "/x", "headers": []}, receive, send)
+
+    assert seen == [{"type": "http.disconnect"}]
+
+
+@pytest.mark.anyio
+async def test_limit_error_reraised_after_the_app_answered_gets_one_413(monkeypatch):
+    """
+    Starlette's error middleware answers 500 and then re-raises. The 500 is
+    replaced by the 413 once, and the re-raised error sends nothing more.
+    """
+    monkeypatch.setattr(request_limits, "MAX_BODY_BYTES", 4)
+
+    async def answers_then_reraises(scope, receive, send):
+        try:
+            await receive()
+        except Exception:
+            await send({"type": "http.response.start", "status": 500, "headers": []})
+            raise
+
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"12345", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    middleware = BodySizeLimitMiddleware(answers_then_reraises)
+    await middleware({"type": "http", "path": "/x", "headers": []}, receive, send)
+
+    starts = [m for m in sent if m["type"] == "http.response.start"]
+    assert [m["status"] for m in starts] == [413]

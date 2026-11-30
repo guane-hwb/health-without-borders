@@ -352,3 +352,17 @@ def test_gemini_client_uses_configured_location(monkeypatch):
         gemini.GeminiMedicalCodingService("model", project_id="p")
 
     assert client_cls.call_args.kwargs["location"] == "us-central1"
+
+
+def test_client_diagnosis_with_a_source_keeps_it(client, db_session, llm):
+    """Only diagnoses without a source are marked as the clinician's."""
+    payload = deepcopy(MOCK_PATIENT_WITH_VISIT)
+    payload["medicalHistory"][0]["diagnosis"] = [
+        {"icd10Code": "J459", "description": "Asma", "source": "clinician"},
+        {"icd10Code": "J069", "description": "IRA"},
+    ]
+
+    assert _sync(client, payload).status_code == 201
+    stored = _stored(db_session, "TEST-UNIT-002")["medicalHistory"][0]["diagnosis"]
+    assert [d["source"] for d in stored] == ["clinician", "clinician"]
+    assert llm.diagnosis_calls == 0
