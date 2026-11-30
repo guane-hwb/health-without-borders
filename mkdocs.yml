@@ -68,3 +68,5 @@ nav:
     - NFC Key Management: infrastructure/nfc-key-management.md
     - NFC Write Metrics: infrastructure/nfc-write-metrics.md
     - ISO 27001 Mapping: infrastructure/iso27001-technical-mapping.md
+  - Compliance:
+    - DPG Self-Assessment: compliance/dpg-checklist.md
