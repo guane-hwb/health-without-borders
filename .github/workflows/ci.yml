@@ -47,6 +47,10 @@ jobs:
           uv export --no-dev --no-hashes --format requirements-txt -o requirements-prod.txt
           uvx pip-audit -r requirements-prod.txt --no-deps --disable-pip
 
+      - name: SBOM generates
+        # The docs workflow publishes it after the merge; fail here instead.
+        run: scripts/generate_sbom.sh "$RUNNER_TEMP/sbom.cdx.json"
+
       - name: Migrations match the models
         env:
           SECRET_KEY: "dummy_secret_for_ci_only"

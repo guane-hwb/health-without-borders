@@ -39,8 +39,9 @@ services:
       REFRESH_TOKEN_EXPIRE_MINUTES: "10080"
       REDIS_URL: redis://redis:6379/0
       # Open components only: RDA bundles go to the HAPI FHIR service below.
-      # The LLM stays off until an open LLM backend exists; diagnoses that
-      # need it become R69 (docs/compliance/platform-independence.md).
+      # No LLM: HWB ships no backend for an open model, so diagnoses that need
+      # one become R69. To code with your model, add a backend for it
+      # (docs/architecture/ai-integration.md, "Adding a New LLM Backend").
       FHIR_BACKEND: fhir_rest
       FHIR_SERVER_URL: http://hapi:8080/fhir
       LLM_BACKEND: noop

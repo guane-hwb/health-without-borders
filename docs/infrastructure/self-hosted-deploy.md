@@ -2,9 +2,10 @@
 
 HWB runs on open components only: PostgreSQL, the backend container and a FHIR R4 server such as
 [HAPI FHIR](https://hapifhir.io/) (Apache-2.0), which receives the RDA bundles in place of the
-Google Cloud Healthcare API. The one feature this setup does not have yet is AI-assisted ICD coding
-of clinical notes: no open LLM backend exists, so it runs with `LLM_BACKEND=noop` (see
-[Platform Independence](../compliance/platform-independence.md)).
+Google Cloud Healthcare API. The one feature it does not include is AI-assisted ICD coding of clinical
+notes: HWB ships no backend for an open model, so this setup runs with `LLM_BACKEND=noop`. To code
+with the model you use, open-weights included, add a backend for it (see
+[Adding a New LLM Backend](../architecture/ai-integration.md#adding-a-new-llm-backend)).
 
 The FHIR part is checked on every pull request: the CI job *FHIR server (HAPI FHIR)* runs a `/sync`
 against a real HAPI FHIR server and checks that each RDA bundle is stored once.
@@ -53,7 +54,7 @@ network, and is a reason not to use this setup as is for real data.
 | `FHIR_BACKEND` | `fhir_rest` | Any FHIR R4 server that supports `POST [base]/Bundle` with conditional create (`If-None-Exist`) |
 | `FHIR_SERVER_URL` | The server's FHIR base, e.g. `https://fhir.example.org/fhir` | Without it, bundles are skipped and the sync reports `fhir_status: "skipped"` |
 | `FHIR_SERVER_TOKEN` | Optional | Sent as `Authorization: Bearer …`. A secret |
-| `LLM_BACKEND` | `noop` | Codes sent by the client are kept; diagnoses that needed the LLM become R69 |
+| `LLM_BACKEND` | `noop`, or the backend you add for your model | With `noop`, codes sent by the client are kept and diagnoses that needed the LLM become R69 |
 | `DATABASE_URL` or `DB_*` | Your PostgreSQL 15 | See [Database](database.md) |
 | `SECRET_KEY` | 32 random bytes, hex | Signs the session tokens |
 | `REDIS_URL` | Optional | See Components above |

@@ -61,3 +61,7 @@ OSI-approved licenses: MIT, BSD or Apache-2.0, except `psycopg2-binary`
 `email-validator` (Unlicense) and `typing-extensions` (PSF-2.0). Of the
 development tools, `pathspec` is MPL-2.0 and the rest are MIT, BSD or
 Apache-2.0.
+
+The full list of production packages, with versions and declared licenses,
+is published as an SBOM (CycloneDX) with the documentation: see
+[Software Bill of Materials](https://guane-hwb.github.io/health-without-borders/compliance/sbom/).

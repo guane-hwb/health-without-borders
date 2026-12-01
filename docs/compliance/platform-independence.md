@@ -1,10 +1,19 @@
 # Platform Independence (DPG indicator 4)
 
-**Status on 2026-12-01: not met.** One closed component is still mandatory in practice: Vertex AI
-(Gemini), which codes clinical notes to ICD-10/ICD-11. The other one, the Google Cloud Healthcare API
-FHIR store, now has a working open alternative: any FHIR R4 server, tested against HAPI FHIR. The rest
-of the stack is open source, and the Google Cloud hosting services can be replaced without changing
-code.
+**Status on 2026-12-01: partial.** No closed component is needed to install and run HWB:
+
+- The Google Cloud Healthcare API FHIR store has a working open alternative: any FHIR R4 server,
+  tested in CI against HAPI FHIR.
+- The ICD coding of clinical notes is not tied to a model. HWB defines the contract a model has to
+  meet (`MedicalCodingService`), and each deployment plugs in the model it uses, open-weights
+  included, by adding a backend: one new module and a line in the factory, with no change to the
+  endpoints, the RDA builder or the app ([how to add one](../architecture/ai-integration.md#adding-a-new-llm-backend)).
+- The rest of the stack is open source, and the Google Cloud hosting services can be replaced
+  without changing code.
+
+What keeps it partial: HWB ships no backend for an open model. The included ones are Gemini (Vertex
+AI, closed, the default of the deployed service) and `noop`. Without a model, the diagnoses of new
+visits become R69, and the app has no screen to pick an ICD code by hand.
 
 The [DPG Standard](https://github.com/DPGAlliance/DPG-Standard/blob/main/standard.md) asks
 solutions with mandatory closed dependencies to show "functional, open alternatives that can be used
@@ -12,6 +21,10 @@ without significant changes to the core product". The
 [evidence guidance](https://github.com/DPGAlliance/dpg-resources/wiki/4.-Platform-Independence)
 asks for a list of core dependencies, the open alternative to each closed one, and a dependency
 graph (SBOM).
+
+For the LLM, HWB's position is that a new backend module is an extension, not a significant change
+to the core product, and that open-weights models able to do the task exist. Whether that is enough
+is for the DPGA reviewer to decide.
 
 ## Core dependencies
 
@@ -32,15 +45,16 @@ Redis is optional. With `REDIS_URL` set, the login rate limiter uses it; without
 its counters in memory. Redis 7.4 and later are not under an OSI-approved license (Redis 8 adds
 AGPLv3), so an open deployment should use Valkey (BSD-3-Clause) or a Redis release before 7.4.
 
-The complete, pinned list of backend packages is `uv.lock`; their licenses are summarized in
-[THIRD_PARTY_NOTICES.md](https://github.com/guane-hwb/health-without-borders/blob/develop/THIRD_PARTY_NOTICES.md).
+The complete, pinned list of backend packages is `uv.lock`. The production ones, with their
+versions, licenses and dependency graph, are published as an [SBOM](sbom.md); their licenses are
+summarized in [THIRD_PARTY_NOTICES.md](https://github.com/guane-hwb/health-without-borders/blob/develop/THIRD_PARTY_NOTICES.md).
 
 ## Closed components and their open alternatives
 
 | Component | Used for | Mandatory today? | Open alternative | Status |
 |---|---|---|---|---|
 | Google Cloud Healthcare API (FHIR store) | Storing the RDA bundles built on every sync | No. It is the default (`FHIR_BACKEND=gcp`) of the deployed service | Any FHIR R4 server, e.g. [HAPI FHIR](https://hapifhir.io/) (Apache-2.0), with `FHIR_BACKEND=fhir_rest` and `FHIR_SERVER_URL` | **Works:** [`fhir/rest.py`](https://github.com/guane-hwb/health-without-borders/blob/develop/app/services/fhir/rest.py). The CI job *FHIR server (HAPI FHIR)* runs a `/sync` against HAPI FHIR v8.12.0-2 and checks that each RDA bundle is stored once |
-| Vertex AI, Gemini | Coding clinical notes, family history and chronic conditions to ICD-10/ICD-11 | **Yes, in practice.** The default is `LLM_BACKEND=gemini`. With `noop` every AI-coded diagnosis becomes R69, and the app has no way to pick a code by hand | An open-weights model behind an OpenAI-compatible server (Ollama, vLLM, llama.cpp), or manual ICD coding in the app | Not implemented. The code goes through a vendor-neutral interface ([`llm/base.py`](https://github.com/guane-hwb/health-without-borders/blob/develop/app/services/llm/base.py)) |
+| Vertex AI, Gemini | Coding clinical notes, family history and chronic conditions to ICD-10/ICD-11 | Not to run the service: it runs with `LLM_BACKEND=noop`. Yes for automatic ICD coding of clinical notes, since the app has no way to pick a code by hand | Any model with a backend that implements `MedicalCodingService`, including an open-weights model behind an OpenAI-compatible server (Ollama, vLLM, llama.cpp) | **Interface ready, no open backend shipped.** The code goes through a model-neutral interface ([`llm/base.py`](https://github.com/guane-hwb/health-without-borders/blob/develop/app/services/llm/base.py)); adding a backend is a new module and a branch in `factory.py` ([guide](../architecture/ai-integration.md#adding-a-new-llm-backend)) |
 | Cloud Run | Running the container | No | Any Docker host or Kubernetes | Works: [`Dockerfile`](https://github.com/guane-hwb/health-without-borders/blob/develop/Dockerfile), [`docker-compose.yml`](https://github.com/guane-hwb/health-without-borders/blob/develop/docker-compose.yml) |
 | Cloud SQL | PostgreSQL 15 | No | Any PostgreSQL 15 | Works: CI runs the integration suite on the `postgres:15` image |
 | Secret Manager | Database password, signing key, NFC key-encryption key | No | Any secret store that sets environment variables | Works: the application reads its secrets only from environment variables |
@@ -60,14 +74,15 @@ LLM_BACKEND=noop
 
 [`docker-compose.yml`](https://github.com/guane-hwb/health-without-borders/blob/develop/docker-compose.yml)
 sets these values. Registration, sync, RDA delivery, NFC keys, search, the access log and statistics
-work. One thing does not: **ICD coding of clinical notes.** Codes sent by the client are kept.
-Diagnoses that needed the LLM become R69 ("unknown and unspecified causes of morbidity").
+work. One thing does not, until a backend for a model is added: **ICD coding of clinical notes.**
+Codes sent by the client are kept. Diagnoses that needed the LLM become R69 ("unknown and
+unspecified causes of morbidity").
 
 ## Planned work
 
 - [x] A generic FHIR R4 REST backend, tested against HAPI FHIR, and a [deployment guide without Google Cloud](../infrastructure/self-hosted-deploy.md).
-- [ ] An LLM backend for OpenAI-compatible servers running an open-weights model.
+- [x] A [guide for adding an LLM backend](../architecture/ai-integration.md#adding-a-new-llm-backend). HWB will not ship a backend for each model: each deployment adds the one for the model it uses (decided 2026-12-01).
 - [ ] Decide whether the app should offer manual ICD coding, which would make the LLM optional.
-- [ ] Publish an SBOM. GitHub's SBOM export is not available for this repository today (the API returns 404).
+- [x] Publish an [SBOM](sbom.md) of the production dependencies.
 
 Status and the remaining indicators: [DPG checklist](dpg-checklist.md).
