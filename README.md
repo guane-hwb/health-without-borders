@@ -31,7 +31,7 @@ This repository contains the source code for the Backend API of the Health Witho
 * **Web Framework:** FastAPI (async)
 * **Database:** PostgreSQL 15 (Cloud SQL in Production)
 * **ORM:** SQLAlchemy 2.0
-* **FHIR Store:** Google Cloud Healthcare API (R4)
+* **FHIR Store:** Google Cloud Healthcare API (R4), or any FHIR R4 server such as HAPI FHIR (`FHIR_BACKEND=fhir_rest`, see [Deployment without Google Cloud](https://guane-hwb.github.io/health-without-borders/infrastructure/self-hosted-deploy/))
 * **LLM:** Google Vertex AI (Gemini; `gemini-3.8-flash` in `us-central1`, set by `LLM_MODEL_NAME` and `LLM_LOCATION`)
 * **Package Manager:** `uv` (Astral)
 * **Infrastructure:** Docker, Google Artifact Registry, Google Cloud Build.
@@ -59,6 +59,7 @@ health-without-borders/
 │       ├── fhir/                     # FHIR Store abstraction (vendor-neutral)
 │       │   ├── base.py               # FHIRStoreBackend Protocol
 │       │   ├── gcp.py                # Google Cloud Healthcare API backend
+│       │   ├── rest.py               # Any FHIR R4 server (e.g. HAPI FHIR)
 │       │   ├── noop.py               # No-op backend (dev/testing)
 │       │   └── factory.py            # Backend selection via FHIR_BACKEND env var
 │       ├── llm/                      # LLM abstraction (vendor-neutral)

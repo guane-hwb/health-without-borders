@@ -57,11 +57,17 @@ class Settings(BaseSettings):
 
     # --- INTEROPERABILITY BACKEND SELECTION ---
     # Controls which concrete implementation is used for the FHIR Store and LLM.
-    # Supported values for FHIR_BACKEND: "gcp", "noop"
+    # Supported values for FHIR_BACKEND: "gcp", "fhir_rest", "noop"
     # Supported values for LLM_BACKEND: "gemini", "noop"
     # This makes the application vendor-neutral and deployable outside GCP.
     FHIR_BACKEND: str = "gcp"
     LLM_BACKEND: str = "gemini"
+
+    # --- GENERIC FHIR R4 SERVER (only used when FHIR_BACKEND=fhir_rest) ---
+    # The server's FHIR base URL, e.g. http://hapi:8080/fhir (HAPI FHIR).
+    FHIR_SERVER_URL: Optional[str] = None
+    # Optional bearer token sent in the Authorization header. A secret.
+    FHIR_SERVER_TOKEN: Optional[str] = None
 
     # --- GOOGLE CLOUD PLATFORM (only used when FHIR_BACKEND=gcp or LLM_BACKEND=gemini) ---
     GCP_PROJECT_ID: Optional[str] = None
