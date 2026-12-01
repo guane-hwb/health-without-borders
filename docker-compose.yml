@@ -38,11 +38,25 @@ services:
       ACCESS_TOKEN_EXPIRE_MINUTES: "60"
       REFRESH_TOKEN_EXPIRE_MINUTES: "10080"
       REDIS_URL: redis://redis:6379/0
+      # Open components only: RDA bundles go to the HAPI FHIR service below.
+      # The LLM stays off until an open LLM backend exists; diagnoses that
+      # need it become R69 (docs/compliance/platform-independence.md).
+      FHIR_BACKEND: fhir_rest
+      FHIR_SERVER_URL: http://hapi:8080/fhir
+      LLM_BACKEND: noop
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
+      hapi:
+        condition: service_started
+
+  hapi:
+    # HAPI FHIR v8.12.0-2, pinned by digest. FHIR base: http://localhost:8090/fhir
+    image: hapiproject/hapi@sha256:0ff86aac4c7bd13a1ee226444a70263bb46ed1c28ef543c30a44f865b80ca04e
+    ports:
+      - "8090:8080"
 
   init:
     build: .

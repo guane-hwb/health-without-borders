@@ -155,6 +155,7 @@ As a Digital Public Good, the project cannot depend exclusively on one cloud ven
 app/services/fhir/
 ├── base.py       # FHIRStoreBackend Protocol — the contract
 ├── gcp.py        # Google Cloud Healthcare API implementation
+├── rest.py       # Any FHIR R4 server over its REST API (e.g. HAPI FHIR)
 ├── noop.py       # No-op implementation (for local dev without a FHIR store)
 ├── factory.py    # Reads FHIR_BACKEND config, returns right instance
 └── __init__.py   # Re-exports fhir_backend singleton + Protocol
@@ -169,11 +170,12 @@ Set `FHIR_BACKEND` in your `.env` file:
 | Value | Effect |
 |---|---|
 | `gcp` (default) | Uses Google Cloud Healthcare API FHIR Store |
+| `fhir_rest` | Sends the bundles to any FHIR R4 server at `FHIR_SERVER_URL` (optional bearer token in `FHIR_SERVER_TOKEN`), with the same conditional create on the bundle identifier. Tested in CI against HAPI FHIR; see [Deployment without Google Cloud](../infrastructure/self-hosted-deploy.md) |
 | `noop` | Discards bundles silently (useful for local dev and tests) |
 
 ### Adding a New Backend
 
-To support another FHIR Store (Azure Health Data Services, AWS HealthLake, HAPI FHIR, a local Docker instance, etc.):
+Any server that implements the FHIR R4 REST API already works with `fhir_rest`. To support a store that needs its own authentication or URL scheme (as the Google Cloud Healthcare API does):
 
 1. Create a new module in `app/services/fhir/` implementing the `FHIRStoreBackend` Protocol (just one method: `send_bundle(bundle: dict) -> FHIRBundleSendResult`).
 2. Register it in `factory.py` with a new branch in `get_fhir_backend()`.

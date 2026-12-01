@@ -126,3 +126,54 @@ jobs:
           FHIR_BACKEND: "noop"
           LLM_BACKEND: "noop"
         run: uv run pytest tests/integration -m pg --no-cov -v
+
+  fhir-server:
+    # The open alternative to the Google Cloud Healthcare API: a /sync with
+    # FHIR_BACKEND=fhir_rest delivers its RDA bundles to a real HAPI FHIR
+    # server, once (docs/compliance/platform-independence.md).
+    name: FHIR server (HAPI FHIR)
+    runs-on: ubuntu-latest
+
+    services:
+      hapi:
+        # v8.12.0-2, pinned by digest.
+        image: hapiproject/hapi@sha256:0ff86aac4c7bd13a1ee226444a70263bb46ed1c28ef543c30a44f865b80ca04e
+        ports:
+          - 8080:8080
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: uv sync --all-groups
+
+      - name: Wait for HAPI FHIR
+        # The image has no shell for a health command; poll its metadata.
+        run: |
+          for i in $(seq 1 60); do
+            curl -sf -o /dev/null http://localhost:8080/fhir/metadata && exit 0
+            sleep 5
+          done
+          echo "HAPI FHIR did not start in 5 minutes" >&2
+          exit 1
+
+      - name: Run tests against HAPI FHIR
+        env:
+          SECRET_KEY: "dummy_secret_for_ci_only"
+          DB_PASS: "dummy_pass"
+          DATABASE_URL: "sqlite:///./test.db"
+          HWB_TEST_FHIR_SERVER_URL: "http://localhost:8080/fhir"
+          FHIR_BACKEND: "noop"
+          LLM_BACKEND: "noop"
+        run: uv run pytest tests/fhir_server -m fhir_server --no-cov -v

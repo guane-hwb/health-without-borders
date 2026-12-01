@@ -1,9 +1,10 @@
 # Platform Independence (DPG indicator 4)
 
-**Status on 2026-11-30: not met.** Two closed components are mandatory in practice: the Google
-Cloud Healthcare API FHIR store and Vertex AI (Gemini). HWB has no working open alternative for
-either yet. The rest of the stack is open source, and the Google Cloud hosting services can be
-replaced without changing code.
+**Status on 2026-12-01: not met.** One closed component is still mandatory in practice: Vertex AI
+(Gemini), which codes clinical notes to ICD-10/ICD-11. The other one, the Google Cloud Healthcare API
+FHIR store, now has a working open alternative: any FHIR R4 server, tested against HAPI FHIR. The rest
+of the stack is open source, and the Google Cloud hosting services can be replaced without changing
+code.
 
 The [DPG Standard](https://github.com/DPGAlliance/DPG-Standard/blob/main/standard.md) asks
 solutions with mandatory closed dependencies to show "functional, open alternatives that can be used
@@ -38,7 +39,7 @@ The complete, pinned list of backend packages is `uv.lock`; their licenses are s
 
 | Component | Used for | Mandatory today? | Open alternative | Status |
 |---|---|---|---|---|
-| Google Cloud Healthcare API (FHIR store) | Storing the RDA bundles built on every sync | **Yes.** It is the default (`FHIR_BACKEND=gcp`); the only other backend, `noop`, discards the bundles | Any FHIR R4 server, e.g. [HAPI FHIR](https://hapifhir.io/) (Apache-2.0) | Not implemented. The code goes through a vendor-neutral interface ([`fhir/base.py`](https://github.com/guane-hwb/health-without-borders/blob/develop/app/services/fhir/base.py)), and the GCP backend is a plain FHIR REST call |
+| Google Cloud Healthcare API (FHIR store) | Storing the RDA bundles built on every sync | No. It is the default (`FHIR_BACKEND=gcp`) of the deployed service | Any FHIR R4 server, e.g. [HAPI FHIR](https://hapifhir.io/) (Apache-2.0), with `FHIR_BACKEND=fhir_rest` and `FHIR_SERVER_URL` | **Works:** [`fhir/rest.py`](https://github.com/guane-hwb/health-without-borders/blob/develop/app/services/fhir/rest.py). The CI job *FHIR server (HAPI FHIR)* runs a `/sync` against HAPI FHIR v8.12.0-2 and checks that each RDA bundle is stored once |
 | Vertex AI, Gemini | Coding clinical notes, family history and chronic conditions to ICD-10/ICD-11 | **Yes, in practice.** The default is `LLM_BACKEND=gemini`. With `noop` every AI-coded diagnosis becomes R69, and the app has no way to pick a code by hand | An open-weights model behind an OpenAI-compatible server (Ollama, vLLM, llama.cpp), or manual ICD coding in the app | Not implemented. The code goes through a vendor-neutral interface ([`llm/base.py`](https://github.com/guane-hwb/health-without-borders/blob/develop/app/services/llm/base.py)) |
 | Cloud Run | Running the container | No | Any Docker host or Kubernetes | Works: [`Dockerfile`](https://github.com/guane-hwb/health-without-borders/blob/develop/Dockerfile), [`docker-compose.yml`](https://github.com/guane-hwb/health-without-borders/blob/develop/docker-compose.yml) |
 | Cloud SQL | PostgreSQL 15 | No | Any PostgreSQL 15 | Works: CI runs the integration suite on the `postgres:15` image |
@@ -48,27 +49,23 @@ The complete, pinned list of backend packages is `uv.lock`; their licenses are s
 
 ## Running without Google Cloud today
 
-The service starts and works without Google Cloud if both closed backends are switched to `noop`:
+[Deployment without Google Cloud](../infrastructure/self-hosted-deploy.md) runs HWB on PostgreSQL,
+HAPI FHIR and the backend container, with:
 
 ```bash
-FHIR_BACKEND=noop
+FHIR_BACKEND=fhir_rest
+FHIR_SERVER_URL=http://hapi:8080/fhir
 LLM_BACKEND=noop
 ```
 
-With these settings, registration, sync, NFC keys, search, the access log and statistics work.
-Two things do not:
-
-- **No RDA delivery.** The bundles are built and then discarded.
-- **No ICD coding of clinical notes.** Codes sent by the client are kept. Diagnoses that needed the
-  LLM become R69 ("unknown and unspecified causes of morbidity").
-
 [`docker-compose.yml`](https://github.com/guane-hwb/health-without-borders/blob/develop/docker-compose.yml)
-does not set these variables yet, so they must be added to the `backend` service's environment.
-This is a development setup, not a functional alternative under the DPG Standard.
+sets these values. Registration, sync, RDA delivery, NFC keys, search, the access log and statistics
+work. One thing does not: **ICD coding of clinical notes.** Codes sent by the client are kept.
+Diagnoses that needed the LLM become R69 ("unknown and unspecified causes of morbidity").
 
 ## Planned work
 
-- [ ] A generic FHIR R4 REST backend, tested against HAPI FHIR, and a deployment guide without Google Cloud.
+- [x] A generic FHIR R4 REST backend, tested against HAPI FHIR, and a [deployment guide without Google Cloud](../infrastructure/self-hosted-deploy.md).
 - [ ] An LLM backend for OpenAI-compatible servers running an open-weights model.
 - [ ] Decide whether the app should offer manual ICD coding, which would make the LLM optional.
 - [ ] Publish an SBOM. GitHub's SBOM export is not available for this repository today (the API returns 404).

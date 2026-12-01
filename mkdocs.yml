@@ -63,6 +63,7 @@ nav:
   - Infrastructure and Security:
     - Database Schema: infrastructure/database.md
     - GCP Deployment: infrastructure/gcp-deploy.md
+    - Deployment without Google Cloud: infrastructure/self-hosted-deploy.md
     - FHIR Store Configuration: infrastructure/healthcare-api.md
     - Security Protocols: infrastructure/security.md
     - NFC Key Management: infrastructure/nfc-key-management.md
