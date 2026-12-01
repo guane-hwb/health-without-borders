@@ -72,4 +72,5 @@ nav:
   - Compliance:
     - DPG Self-Assessment: compliance/dpg-checklist.md
     - Platform Independence: compliance/platform-independence.md
+    - Software Bill of Materials: compliance/sbom.md
     - Extracting Non-PII Data: compliance/non-pii-data-extraction.md

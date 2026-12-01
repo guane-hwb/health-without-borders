@@ -153,7 +153,7 @@ app/services/
 
 The endpoint imports `medical_llm_processor` from `app.services.llm`. It never imports a concrete LLM client. The factory reads the `LLM_BACKEND` environment variable at startup to decide which implementation to use.
 
-Note that `prompts.py` and `schemas.py` are provider-agnostic — prompts are plain strings and the response schemas are plain dicts. Any new LLM backend can reuse them. The terminology validation in `gemini.py` uses the shared `terminology` singleton from `app.services.terminology`.
+`prompts.py` holds plain strings that any model can take. `schemas.py` holds the response schemas as plain dicts, written in the OpenAPI subset that Vertex AI uses (`"type": "ARRAY"`, `"nullable": true`); a backend whose API takes standard JSON Schema converts them (see below). The catalog validation in `gemini.py` uses the shared `terminology` singleton from `app.services.terminology`.
 
 ### Configuration
 
@@ -166,11 +166,64 @@ Set `LLM_BACKEND` in your `.env` file:
 
 ### Adding a New LLM Backend
 
-To support OpenAI, Anthropic, local Llama, or any other provider:
+HWB does not ship a backend for every provider. It defines the contract that any model has to meet,
+so whoever deploys HWB can plug in the model they use: an open-weights model on their own servers
+(for example behind Ollama, vLLM or llama.cpp, which expose an OpenAI-compatible API) or another
+hosted provider. Until a backend is configured, `LLM_BACKEND=noop` runs the service without AI
+coding (see [What `noop` means](#what-noop-means) below).
 
-1. Create a new module in `app/services/llm/` implementing the `MedicalCodingService` Protocol — three methods: `extract_diagnoses()`, `code_family_history_item()`, and `code_chronic_condition()`.
-2. Register it in `factory.py` with a new branch in `get_llm_service()`.
-3. Set `LLM_BACKEND="your_backend_name"` in the environment.
-4. Import and use the `terminology` singleton from `app.services.terminology` for post-LLM code validation.
+#### Steps
 
-The prompts and response schemas work across any structured-output-capable LLM, so most of the work is just adapting the API call format.
+1. Create a module in `app/services/llm/`, for example `local.py`, with a class that implements
+   `MedicalCodingService` ([`base.py`](https://github.com/guane-hwb/health-without-borders/blob/develop/app/services/llm/base.py)):
+   `extract_diagnoses()`, `code_family_history_item()` and `code_chronic_condition()`.
+2. Add a branch for it in `get_llm_service()` in
+   [`factory.py`](https://github.com/guane-hwb/health-without-borders/blob/develop/app/services/llm/factory.py),
+   and add any settings it needs (server URL, model name, token) to `app/core/config.py` and
+   `.env.example`. A token is a secret: read it from the environment, never from the code.
+3. Set `LLM_BACKEND` to the new identifier.
+4. Add tests that mock the model's API, like `tests/api/v1/test_llm_validation.py` does for Gemini.
+   CI requires 100 % line and branch coverage.
+
+#### What the rest of the code expects
+
+| Requirement | Why |
+|---|---|
+| The three methods are synchronous and thread-safe | `/sync` runs them with `asyncio.to_thread`, up to `LLM_MAX_CONCURRENT_CALLS` at a time |
+| Each call stops after `LLM_TIMEOUT_SECONDS` | `/sync` has a total budget (`LLM_SYNC_BUDGET_SECONDS`) but cannot interrupt a call that is already running |
+| A method never raises | On any error it returns the R69 fallback: `fallback_diagnosis()` or `fallback_coding()` from `base.py` |
+| Every ICD code is checked against the catalog before it is returned | An invalid ICD-10 code becomes R69 and an invalid ICD-11 code is dropped. `gemini.py` does this in `_validate_and_fix_diagnosis()` and `_validate_and_fix_dict()`; a new backend can import them or apply the same rules with `terminology.terminal_icd10()` and `terminology.validate_icd11()` |
+| The class has a `model_name` attribute | It is stored with every AI-suggested diagnosis as its provenance |
+| Clinical text is never logged | Log the exception type, not the message or the prompt |
+
+#### Prompts and response schemas
+
+Reuse the system instructions and prompt builders in `prompts.py`: they hold the coding rules
+(codes without dots, R69 when uncertain, no ICD-11 guessing, descriptions in Spanish).
+
+Ask the model for JSON that matches `schemas.py`. If its API takes standard JSON Schema (an
+OpenAI-compatible `response_format` of type `json_schema`, for example), convert the schemas:
+lowercase the types (`"ARRAY"` → `"array"`) and turn `"nullable": true` into a type that also
+allows `null`. If the model cannot be held to a schema, parse its answer defensively: a reply that
+does not parse is an error, and becomes R69.
+
+#### Choosing a model
+
+The quality of ICD coding varies a lot between models, and HWB has not measured any model other
+than Gemini. Before using a model with real patients, run it on synthetic clinical notes whose
+correct codes are known and compare its answers.
+
+Where the model runs also matters: the clinical notes of each new visit, and the family history
+and chronic conditions as typed, are sent to it. A model on your own servers keeps them there; a
+hosted provider is a data processor, and the legal review of the deployment has to cover it.
+
+#### What `noop` means
+
+With `LLM_BACKEND=noop` the service works without any model:
+
+- Codes the app sends are kept: a diagnosis the clinician coded, if its code is in the catalog, goes into the RDA as is.
+- A new visit without a diagnosis gets R69 ("unknown and unspecified causes of morbidity"), and
+  family history and chronic conditions get R69 too.
+
+The app has no screen to pick an ICD code by hand today, so in practice a deployment without a
+model sends R69 for the diagnoses of its visits.
