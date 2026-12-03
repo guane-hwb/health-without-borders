@@ -94,6 +94,7 @@ from app.services.patient_service import (
     DuplicateIdentityError,
     IdentityMismatchError,
     InvalidPatientDataError,
+    check_sync_admissible,
     claim_fhir_delivery,
     compute_background_hash,
     create_or_update_patient,
@@ -668,15 +669,20 @@ async def sync_patient(
         # only visits and background items the server does not have yet are
         # new, and the check below and the LLM calls must use that, not the
         # size of the payload.
-        expected_patient_id, stored_record = await asyncio.to_thread(
-            get_stored_record_for_sync,
-            db,
-            patient_data.patientId,
-            patient_data.device_uid,
-        )
-        # Release the connection: the LLM calls below can take seconds each and
-        # must not hold a pooled connection "idle in transaction".
-        await asyncio.to_thread(db.rollback)
+        try:
+            expected_patient_id, stored_record = await asyncio.to_thread(
+                get_stored_record_for_sync,
+                db,
+                patient_data.patientId,
+                patient_data.device_uid,
+            )
+            # A payload the write will refuse (409) is refused here, before
+            # its clinical notes reach the LLM. The write checks again.
+            await asyncio.to_thread(check_sync_admissible, db, patient_data)
+        finally:
+            # Release the connection: the LLM calls below can take seconds
+            # each and must not hold a pooled connection "idle in transaction".
+            await asyncio.to_thread(db.rollback)
 
         # Which builds still sync an existing record without baseVersion, so
         # the field can be made mandatory once none is left in the field.
