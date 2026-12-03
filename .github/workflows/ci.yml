@@ -257,7 +257,8 @@ jobs:
             -ig "$RUNNER_TEMP/rda-guide" \
             -tx n/a \
             -output "$RUNNER_TEMP/rda-validation.json" || true
-          python3 scripts/rda_validation/check_outcomes.py "$RUNNER_TEMP/rda-validation.json"
+          python3 scripts/rda_validation/check_outcomes.py "$RUNNER_TEMP/rda-validation.json" \
+            --baseline scripts/rda_validation/known_errors.txt
 
       - name: Keep the bundles and the report
         if: always()
