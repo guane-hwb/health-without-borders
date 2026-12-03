@@ -110,7 +110,12 @@ class Settings(BaseSettings):
     # A rotated refresh token presented again within this many seconds, while the
     # token issued in its place is still unused, is a retry after a lost
     # response, not theft: it gets a new pair instead of revoking every session.
-    REFRESH_RETRY_GRACE_SECONDS: int = 120
+    # Default: as long as a refresh token lives. In the field the retry comes
+    # when the signal does, often many minutes later, and 120 s (the value until
+    # 2026-12) ended every session of the user and wiped the NFC keyring
+    # (backend audit 2026-11-30, x-30nov26-respuesta-de-refresh-perdida-cierra-
+    # todas-las-sesiones). Lower it to detect a copy sooner.
+    REFRESH_RETRY_GRACE_SECONDS: int = 7 * 24 * 60 * 60
     
     # --- NFC ---
     # Version 0 is reserved for this legacy single key. Tags written before key
