@@ -1,8 +1,8 @@
 # Base image pinned by digest, so a rebuild of the same commit gets the same
 # operating system packages. To take security updates, replace the digest
 # with the one `docker pull python:3.11-slim` reports (docs/infrastructure/
-# gcp-deploy.md § 7). This one was published 2026-11-05.
-ARG PYTHON_IMAGE=python:3.11-slim@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535
+# gcp-deploy.md § 7). This one was taken 2026-12-03.
+ARG PYTHON_IMAGE=python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 
 # ---- build stage: resolve the virtualenv from the lockfile -----------------
 FROM ${PYTHON_IMAGE} AS builder

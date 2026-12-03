@@ -350,7 +350,7 @@ class TestOrgAdminReporting:
 
 class TestAttributionUsesServerClock:
     def test_a_skewed_client_clock_does_not_flip_attribution(
-        self, client, clinician, admin
+        self, client, clinician, admin, db_session
     ):
         """
         Two sightings of one chip arrive in order: version 0 first, then
@@ -363,6 +363,11 @@ class TestAttributionUsesServerClock:
             json={"entries": [_entry("uid-skew", 0, days_ago=1)]},
             headers=_auth(clinician),
         )
+        # SQLite keeps reported_at to the second: move the first report back,
+        # as two separate requests are in PostgreSQL.
+        first = db_session.query(NfcKeyVersionObservation).one()
+        first.reported_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db_session.commit()
         client.post(
             SYNC_URL,
             json={"entries": [_entry("uid-skew", 1, days_ago=30, header=True)]},
@@ -374,6 +379,68 @@ class TestAttributionUsesServerClock:
         counts = {(c["key_version"], c["device_role"]): c for c in body["counts"]}
         assert (0, "patient") not in counts
         assert counts[(1, "patient")]["devices"] == 1
+
+
+    def test_in_one_batch_the_newest_sighting_by_the_device_clock_wins(
+        self, client, clinician, admin
+    ):
+        """
+        One batch reports the same chip twice: same server time, so the
+        device's clock decides. It read the chip on version 0 a week ago and
+        on version 1 yesterday.
+        """
+        client.post(
+            SYNC_URL,
+            json={"entries": [
+                _entry("uid-batch", 1, days_ago=1, header=True),
+                _entry("uid-other", 1, days_ago=3, header=True),
+                _entry("uid-batch", 0, days_ago=7),
+            ]},
+            headers=_auth(clinician),
+        )
+
+        body = client.get(USAGE_URL, headers=_auth(admin)).json()
+
+        counts = {(c["key_version"], c["device_role"]): c for c in body["counts"]}
+        assert (0, "patient") not in counts
+        assert counts[(1, "patient")]["devices"] == 2
+        newest = datetime.fromisoformat(counts[(1, "patient")]["last_seen_at"])
+        if newest.tzinfo is None:
+            newest = newest.replace(tzinfo=timezone.utc)
+        # The newer of the two chips' sightings, one day ago.
+        assert datetime.now(timezone.utc) - newest < timedelta(days=2)
+
+
+class TestTelemetryRateLimit:
+    """be-30nov26-telemetria-nfc-sin-tope-de-volumen: a batch limit per user."""
+
+    def test_the_61st_batch_in_a_minute_is_refused(self, client, clinician):
+        for _ in range(60):
+            ok = client.post(
+                SYNC_URL, json={"entries": [_entry("uid-rl", 0)]},
+                headers=_auth(clinician),
+            )
+            assert ok.status_code == 202
+        refused = client.post(
+            SYNC_URL, json={"entries": [_entry("uid-rl", 0)]},
+            headers=_auth(clinician),
+        )
+        assert refused.status_code == 429
+
+    def test_the_limit_is_per_user_not_per_connection(
+        self, client, clinician, admin
+    ):
+        """Phones behind one hotspot share an IP; each user has its own limit."""
+        for _ in range(60):
+            client.post(
+                SYNC_URL, json={"entries": [_entry("uid-rl", 0)]},
+                headers=_auth(clinician),
+            )
+        other = client.post(
+            SYNC_URL, json={"entries": [_entry("uid-rl", 0)]},
+            headers=_auth(admin),
+        )
+        assert other.status_code == 202
 
 
 class TestNoUidStored:

@@ -1634,7 +1634,8 @@ def test_patient_repr(client: TestClient, db_session):
     patient = db_session.query(Patient).first()
     text = repr(patient)
     assert "Patient" in text
-    assert patient.frontend_patient_id in text
+    assert patient.id in text
+    assert patient.document_number not in text
 
 
 # ============================================================================
@@ -1692,6 +1693,53 @@ def test_rate_limit_no_forwarded_uses_peer():
     request.headers = {}
     request.client.host = "203.0.113.5"
     assert _get_real_client_ip(request) == "203.0.113.5"
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    [None, "Basic abc", "Bearer not-a-jwt", "Bearer "],
+)
+def test_user_rate_limit_key_without_a_valid_token_uses_the_ip(authorization):
+    """No usable bearer token: the key falls back to the client IP."""
+    from unittest.mock import MagicMock
+
+    from app.core.rate_limit import user_or_client_ip
+
+    request = MagicMock()
+    request.headers = {} if authorization is None else {"authorization": authorization}
+    request.client.host = "203.0.113.5"
+    assert user_or_client_ip(request) == "203.0.113.5"
+
+
+def test_user_rate_limit_key_without_a_subject_uses_the_ip():
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import MagicMock
+
+    import jwt as pyjwt
+
+    from app.core.config import settings
+    from app.core.rate_limit import user_or_client_ip
+
+    token = pyjwt.encode(
+        {"exp": datetime.now(timezone.utc) + timedelta(minutes=5)},
+        settings.SECRET_KEY,
+        algorithm=settings.ALGORITHM,
+    )
+    request = MagicMock()
+    request.headers = {"authorization": f"Bearer {token}"}
+    request.client.host = "203.0.113.5"
+    assert user_or_client_ip(request) == "203.0.113.5"
+
+
+def test_user_rate_limit_key_is_the_token_subject():
+    from unittest.mock import MagicMock
+
+    from app.core.rate_limit import user_or_client_ip
+    from app.core.security import create_access_token
+
+    request = MagicMock()
+    request.headers = {"authorization": f"Bearer {create_access_token('user-42')}"}
+    assert user_or_client_ip(request) == "user:user-42"
 
 
 def test_rate_limit_redis_branch():

@@ -169,11 +169,10 @@ class NationalityStat(BaseModel):
     patient has none. In practice that is an ISO 3166-1 *alpha-3* code such as
     'COL', because the registration form writes alpha-3.
 
-    Note that this is not the representation the RDA implementation guide binds
-    to: the nationality extension requires an ISO 3166-1 *numeric* code. That
-    mismatch is a separate, pre-existing conformance issue in the FHIR bundle
-    builder and is deliberately not papered over here — this endpoint reports
-    what is actually in the database.
+    The RDA implementation guide binds nationality to ISO 3166-1 *numeric*
+    codes; the FHIR bundle builder converts alpha-3 to numeric when it writes
+    the extension (``fhir_service._country_coding``). This endpoint reports
+    what is actually in the database, alpha-3.
 
     Resolving a code to a country name and flag is left to the client.
     """

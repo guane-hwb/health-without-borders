@@ -12,6 +12,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -147,30 +148,45 @@ def summarize_key_version_usage(
     that has genuinely migrated keeps its old version vetoed until that
     sighting leaves the window, which errs on the safe side.
     """
-    rows = (
-        db.query(NfcKeyVersionObservation)
-        # Ordered by the server's own clock, not the client's. "Latest
-        # sighting wins" decides which version a chip is attributed to, and a
-        # device with a skewed clock could otherwise make a stale sighting
-        # outrank a newer one reported from another device.
-        .order_by(NfcKeyVersionObservation.reported_at.asc())
-        .all()
-    )
-
+    obs = NfcKeyVersionObservation
     cutoff = datetime.now(timezone.utc) - timedelta(days=window_days)
+
+    # The veto, aggregated in the database: one row per version, with its
+    # newest sighting by the device's clock.
     all_versions: set[int] = set()
     seen_recently: set[int] = set()
-    # device_ref -> (role, version, observed_at) of the latest sighting.
-    latest: dict[str, tuple[str, int, datetime]] = {}
-    for row in rows:
-        all_versions.add(row.key_version)
-        if _as_utc(row.observed_at) >= cutoff:
-            seen_recently.add(row.key_version)
-        latest[row.device_ref] = (
-            row.device_role,
-            row.key_version,
-            row.observed_at,
+    for version, newest in db.query(
+        obs.key_version, func.max(obs.observed_at)
+    ).group_by(obs.key_version):
+        all_versions.add(version)
+        if _as_utc(newest) >= cutoff:
+            seen_recently.add(version)
+
+    # Each chip's latest sighting, by the server's own clock, not the
+    # client's: "latest sighting wins" decides which version a chip is
+    # attributed to, and a device with a skewed clock could otherwise make a
+    # stale sighting outrank a newer one reported from another device. Only
+    # those rows leave the database, one per chip (or a few, when a chip was
+    # reported twice in one batch: the newest by the device's clock wins).
+    newest_report = (
+        db.query(obs.device_ref, func.max(obs.reported_at).label("reported_at"))
+        .group_by(obs.device_ref)
+        .subquery()
+    )
+    latest_rows = (
+        db.query(obs.device_ref, obs.device_role, obs.key_version, obs.observed_at)
+        .join(
+            newest_report,
+            (obs.device_ref == newest_report.c.device_ref)
+            & (obs.reported_at == newest_report.c.reported_at),
         )
+        .order_by(obs.observed_at.asc(), obs.id.asc())
+    )
+    # device_ref -> (role, version, observed_at) of the latest sighting.
+    latest: dict[str, tuple[str, int, datetime]] = {
+        ref: (role, version, observed_at)
+        for ref, role, version, observed_at in latest_rows
+    }
 
     counts: dict[tuple[int, str], dict] = {}
     for role, version, observed_at in latest.values():

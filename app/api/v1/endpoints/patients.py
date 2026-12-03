@@ -22,7 +22,7 @@ from app.core.errors import (
     ApiError,
 )
 from app.core.phi_sanitizer import mask_id, pseudonym
-from app.core.rate_limit import limiter
+from app.core.rate_limit import limiter, user_or_client_ip
 from app.db.models import Patient, User, UserRole
 from app.db.session import get_db
 from app.schemas.emergency_access import (
@@ -1184,7 +1184,9 @@ async def sync_emergency_access(
     response_model=NfcKeyVersionSyncResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
+@limiter.limit(settings.RATE_LIMIT_NFC_TELEMETRY, key_func=user_or_client_ip)
 def sync_nfc_key_versions(
+    request: Request,
     payload: NfcKeyVersionSyncRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -1216,10 +1218,14 @@ def sync_nfc_key_versions(
     **Versions that do not exist** (live or revoked) are dropped: no chip can be
     on one. `stored` is then lower than `received`.
 
+    **Rate limit:** `RATE_LIMIT_NFC_TELEMETRY` (60 batches a minute) per
+    signed-in user. A refused batch stays pending on the device.
+
     **Responses:**
     - `202`: Batch accepted. Body reports `received` and `stored`.
     - `403`: Caller is not `doctor`, `nurse` or `org_admin`.
     - `422`: Missing or malformed body fields (e.g. empty `entries`).
+    - `429`: Rate limit exceeded.
     """
     if current_user.role not in {
         UserRole.doctor,
@@ -1292,6 +1298,7 @@ def get_nfc_key_version_usage(
     response_model=NfcWriteMetricSyncResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
+@limiter.limit(settings.RATE_LIMIT_NFC_TELEMETRY, key_func=user_or_client_ip)
 def sync_nfc_write_metrics(
     payload: NfcWriteMetricSyncRequest,
     request: Request,
@@ -1331,11 +1338,15 @@ def sync_nfc_write_metrics(
     `received`, and the log says how many were dropped and why, never the
     values.
 
+    **Rate limit:** `RATE_LIMIT_NFC_TELEMETRY` (60 batches a minute) per
+    signed-in user. A refused batch stays pending on the device.
+
     **Responses:**
     - `202`: Batch accepted. Body reports `received` and `stored`.
     - `403`: Caller is not `doctor`, `nurse` or `org_admin`.
     - `422`: Missing or malformed body fields (e.g. empty `entries`, a
       `written_at` without an offset, a value out of range).
+    - `429`: Rate limit exceeded.
     """
     if current_user.role not in {
         UserRole.doctor,

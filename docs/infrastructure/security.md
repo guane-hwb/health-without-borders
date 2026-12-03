@@ -124,11 +124,11 @@ Scanning is `POST /api/v1/patients/scan`, with both UIDs in the body: a UID in t
 
 ### 4.3. Rate Limiting
 
-API endpoints that are vulnerable to brute-force attacks (`/login/access-token`, `/users/me/password`, `/patients/search`) enforce per-client request limits using [SlowAPI](https://github.com/laurents/slowapi).
+API endpoints that are vulnerable to brute-force attacks (`/login/access-token`, `/users/me/password`, `/patients/search`) enforce per-client request limits, and the two NFC telemetry uploads (`/patients/nfc-key-versions`, `/patients/nfc-write-metrics`) a per-user one, using [SlowAPI](https://github.com/laurents/slowapi).
 
 - **Backend Storage:** Redis when `REDIS_URL` is set, shared across all Cloud Run instances. **The current deployment does not set it**, so each instance counts in its own memory (the effective limit is multiplied by the number of instances, at most 3, and resets when an instance starts). Redis is not provisioned on purpose: the per-account limit below, kept in PostgreSQL, is what stops guessing an account's password from many addresses or instances.
 - **Client IP Detection:** Read from the `X-Forwarded-For` header, but never from its leftmost entries, which the client controls. With `TRUSTED_PROXY_HOPS` trusted proxies in front of the service (default `1`: Cloud Run's own front end), the client is the n-th entry from the right. A deployment behind one more proxy (a load balancer in front of Cloud Run, nginx) must raise it to match; otherwise every client behind that proxy shares one limit.
-- **Default Limits:** `10/minute` for login and for password changes (each endpoint counts separately), `30/minute` for patient search. Configurable via `RATE_LIMIT_LOGIN` and `RATE_LIMIT_PATIENT_SEARCH` environment variables.
+- **Default Limits:** `10/minute` for login and for password changes (each endpoint counts separately), `30/minute` for patient search, `60/minute` per signed-in user for each NFC telemetry upload (keyed on the user, so phones sharing one hotspot do not share it; the app sends one batch per sync and a refused batch stays pending). Configurable via `RATE_LIMIT_LOGIN`, `RATE_LIMIT_PATIENT_SEARCH` and `RATE_LIMIT_NFC_TELEMETRY`.
 
 **Per-account limit on failed sign-ins.** Independent of the address and of the instance: failures are counted per account in PostgreSQL (`login_failures`, shared by every instance, no Redis needed).
 
