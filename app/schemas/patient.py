@@ -1,5 +1,5 @@
 """
-Patient Schema — Resolution 1888/2025 + IG RDA v0.8.1 Compliance
+Patient Schema — Resolution 1888/2025 + RDA implementation guide 1.0.3
 
 Rewritten to match the official MinSalud Postman collection v1.4 field by field.
 
@@ -482,7 +482,7 @@ class FamilyHistoryItem(BaseModel):
 
 
 class ChronicConditionItem(BaseModel):
-    """Antecedente patológico estructurado — IG RDA v0.8.1 ConditionStatementRDA."""
+    """Antecedente patológico estructurado — IG RDA ConditionStatementRDA."""
     chronicDescription: str = Field(
         ..., description="Descripción de la condición crónica, tal como la registró el profesional"
     )

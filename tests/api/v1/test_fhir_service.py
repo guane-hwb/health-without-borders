@@ -23,6 +23,8 @@ All tests are pure-Python — no DB, no HTTP client.
 from datetime import date, datetime
 from unittest.mock import patch
 
+import pytest
+
 from app.schemas.patient import (
     Address,
     AllergyCategory,
@@ -334,7 +336,7 @@ class TestDisplayHelpers:
         assert _family_rel_display(FamilyRelationship.PADRES) == "Padres"
 
     def test_diag_type_display(self):
-        assert _diag_type_display(DiagnosisType.IMPRESION_DIAGNOSTICA) == "Impresión diagnóstica"
+        assert _diag_type_display(DiagnosisType.IMPRESION_DIAGNOSTICA) == "Impresión Diagnóstica"
         assert _diag_type_display(DiagnosisType.CONFIRMADO_NUEVO) == "Confirmado Nuevo"
 
     def test_risk_factor_display(self):
@@ -1115,3 +1117,91 @@ def test_every_country_has_a_display_name():
     from app.services import iso3166
 
     assert all(name for _, _, _, name in iso3166._COUNTRIES)
+
+
+# --- Displays and diagnosis roles as the RDA guide 1.0.3 has them (backend
+# audit 2026-11-30, be-30nov26-displays-fhir-de-modalidad-y-rol-de-diagnostico) ---
+
+
+def _encounter(bundle):
+    return next(e["resource"] for e in bundle["entry"]
+                if e["resource"]["resourceType"] == "Encounter")
+
+
+def _diagnoses(n):
+    return [
+        DiagnosisItem(icd10Code="J06.9", icd11Code="CA0Z", description=f"Diagnóstico {i}")
+        for i in range(n)
+    ]
+
+
+def test_the_main_diagnosis_and_the_comorbidities_follow_the_guide_slices():
+    visit = _make_visit().model_copy(update={"diagnosis": _diagnoses(3)})
+
+    entries = _encounter(build_rda_consulta(_make_patient(), visit))["diagnosis"]
+
+    assert [(d["id"], d["rank"], d["use"]["coding"][0]["code"], d["use"]["coding"][0]["display"])
+            for d in entries] == [
+        ("MainDiagnosis", 1, "8319008", "diagnóstico primario"),
+        ("Comorbidity-1", 2, "398192003", "comorbilidades"),
+        ("Comorbidity-2", 3, "398192003", "comorbilidades"),
+    ]
+    assert "extension" in entries[0]  # the RIPS type of the principal diagnosis
+    assert all("extension" not in d for d in entries[1:])
+
+
+def test_the_encounter_lists_four_diagnoses_and_the_composition_all(caplog):
+    import logging
+
+    visit = _make_visit().model_copy(update={"diagnosis": _diagnoses(6)})
+    logger = logging.getLogger("app.services.fhir_service")
+    logger.addHandler(caplog.handler)  # the app's logging config does not propagate
+    caplog.set_level(logging.WARNING, logger="app.services.fhir_service")
+    try:
+        bundle = build_rda_consulta(_make_patient(), visit)
+    finally:
+        logger.removeHandler(caplog.handler)
+
+    assert [d["id"] for d in _encounter(bundle)["diagnosis"]] == [
+        "MainDiagnosis", "Comorbidity-1", "Comorbidity-2", "Comorbidity-3",
+    ]
+    conditions = [e for e in bundle["entry"] if e["resource"]["resourceType"] == "Condition"]
+    assert len(conditions) == 6
+    assert "Visit has 6 diagnoses; the Encounter lists the first 4" in caplog.text
+
+
+@pytest.mark.parametrize("code, display", [
+    ("01", "Intramural"),
+    ("02", "Extramural unidad móvil"),
+    ("03", "Extramural domiciliaria"),
+    ("04", "Extramural jornada de salud"),
+    ("05", "Extramural (atención pre hospitalaria o transporte asistencial)"),
+    ("06", "Telemedicina interactiva"),
+    ("07", "Telemedicina no interactiva"),
+    ("08", "Telemedicina - Telexperticia"),
+    ("09", "Telemedicina - Telemonitoreo"),
+])
+def test_modality_display_matches_the_guide(code, display):
+    from app.schemas.patient import CareModality
+    from app.services.fhir_service import _modality_display
+
+    assert CareModality(code)  # every code the app may send has a display
+    assert _modality_display(code) == display
+
+
+def test_other_displays_match_the_guide():
+    from types import SimpleNamespace
+
+    from app.services.fhir_service import (
+        _allergy_category_display,
+        _doc_type_display,
+        _gender_group_display,
+        _service_group_display,
+    )
+
+    assert _gender_group_display(SimpleNamespace(value="03")) == "Indeterminado o Intersexual"
+    assert _allergy_category_display(SimpleNamespace(value="04")) == (
+        "Sustancia que entran en contacto con la piel"
+    )
+    assert _doc_type_display("TI") == "Tarjeta de Identidad"
+    assert _service_group_display("02") == "Apoyo diagnóstico y complementación terapéutica"

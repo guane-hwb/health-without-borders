@@ -181,3 +181,90 @@ jobs:
           FHIR_BACKEND: "noop"
           LLM_BACKEND: "noop"
         run: uv run pytest tests/fhir_server -m fhir_server --no-cov -v
+
+  rda-profiles:
+    # The RDA bundles checked against the profiles of the Ministry's
+    # implementation guide with the official HL7 validator. The FHIR Store
+    # only validates base R4 (docs/architecture/fhir-rda.md § 6).
+    name: RDA profiles (HL7 validator)
+    runs-on: ubuntu-latest
+    env:
+      VALIDATOR_VERSION: "7.0.6"
+      VALIDATOR_SHA256: "2686590539f0b3ba7683149b25d78249f6886c04e2c326e884c5049d8947df89"
+      RDA_GUIDE_VERSION: "1.0.3"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install dependencies
+        run: uv sync --all-groups
+
+      - name: Cache the validator and FHIR packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/validator
+            ~/.fhir/packages
+          key: hl7-validator-${{ env.VALIDATOR_VERSION }}-rda-${{ env.RDA_GUIDE_VERSION }}
+
+      - name: Download the HL7 validator
+        run: |
+          mkdir -p ~/validator
+          jar=~/validator/validator_cli.jar
+          if [ ! -f "$jar" ]; then
+            curl -fsSL --retry 3 -o "$jar" \
+              "https://github.com/hapifhir/org.hl7.fhir.core/releases/download/${VALIDATOR_VERSION}/validator_cli.jar"
+          fi
+          echo "${VALIDATOR_SHA256}  $jar" | sha256sum -c -
+
+      - name: Download the RDA guide
+        run: scripts/rda_validation/fetch_guide.sh "$RUNNER_TEMP/rda-guide" "$RDA_GUIDE_VERSION"
+
+      - name: Build synthetic RDA bundles
+        env:
+          SECRET_KEY: "dummy_secret_for_ci_only"
+          DB_PASS: "dummy_pass"
+          DATABASE_URL: "sqlite:///./test.db"
+          FHIR_BACKEND: "noop"
+          LLM_BACKEND: "noop"
+        run: uv run python scripts/rda_validation/build_sample_bundles.py "$RUNNER_TEMP/rda-samples"
+
+      - name: Validate against the RDA profiles
+        # -tx n/a: no terminology server; codes of the guide's own code
+        # systems are still checked against the downloaded ones.
+        run: |
+          java -jar ~/validator/validator_cli.jar "$RUNNER_TEMP"/rda-samples/*.json \
+            -version 4.0.1 \
+            -ig hl7.terminology.r4#7.5.0 \
+            -ig hl7.fhir.uv.extensions.r4#5.4.0 \
+            -ig "$RUNNER_TEMP/rda-guide" \
+            -tx n/a \
+            -output "$RUNNER_TEMP/rda-validation.json" || true
+          python3 scripts/rda_validation/check_outcomes.py "$RUNNER_TEMP/rda-validation.json"
+
+      - name: Keep the bundles and the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rda-validation
+          path: |
+            ${{ runner.temp }}/rda-samples/
+            ${{ runner.temp }}/rda-validation.json
+          retention-days: 7
