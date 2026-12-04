@@ -159,13 +159,12 @@ class TestTokenRefresh:
         tokens = self._setup_and_login(client, db_session)
         old_refresh = tokens["refresh_token"]
 
-        # First refresh succeeds
-        client.post("/api/v1/login/refresh", json={"refresh_token": old_refresh})
-        # Past the retry grace period (a lost response may be retried within it)
-        db_session.query(RevokedToken).update(
-            {RevokedToken.revoked_at: datetime.now(timezone.utc) - timedelta(minutes=5)}
+        # First refresh succeeds, and the token it issued is used: the old one
+        # is no longer a retry after a lost response.
+        rotated = client.post("/api/v1/login/refresh", json={"refresh_token": old_refresh})
+        client.post(
+            "/api/v1/login/refresh", json={"refresh_token": rotated.json()["refresh_token"]}
         )
-        db_session.commit()
 
         # Second attempt with same token fails (revoked)
         response = client.post(
@@ -352,7 +351,6 @@ class TestLogout:
 
     def test_logout_purges_expired_revoked_tokens(self, client: TestClient, db_session):
         """Logout removes revocation rows whose tokens have already expired."""
-        from datetime import datetime, timedelta, timezone
 
         db_session.add(RevokedToken(
             jti="expired-jti",
@@ -407,7 +405,6 @@ class TestLogout:
 
     def test_logout_with_token_missing_jti(self, client: TestClient, db_session):
         """Logout with a valid JWT that has no jti claim returns 401."""
-        from datetime import datetime, timedelta, timezone
 
         import jwt
 
@@ -531,7 +528,6 @@ class TestJWTProtection:
         assert response.status_code == 401
 
     def _encode(self, claims: dict) -> str:
-        from datetime import datetime, timedelta, timezone
 
         import jwt
 

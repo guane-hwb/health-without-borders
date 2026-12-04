@@ -162,13 +162,74 @@ def test_refresh_retry_within_grace_does_not_revoke_everything(client, db_sessio
     assert _me(client, other_device["access_token"]).status_code == 401
 
 
-def test_a_retry_after_the_grace_period_is_reuse(client, db_session, accounts):
+def _minutes_later(db_session, minutes):
+    db_session.query(RevokedToken).update(
+        {RevokedToken.revoked_at: datetime.now(timezone.utc) - timedelta(minutes=minutes)}
+    )
+    db_session.commit()
+
+
+def test_a_late_retry_with_an_unused_replacement_is_not_reuse(client, db_session, accounts):
+    """Audit 2026-11-30 PoC-2: the response is lost and the device retries when
+    the signal comes back, ten minutes later. It ended every session of the
+    user, and the app wiped the NFC keyring."""
+    other_device = _login(client, "doc@clinic.org").json()
+    first = accounts["doctor"]["refresh_token"]
+    lost = _refresh(client, first)
+    assert lost.status_code == 200
+    _minutes_later(db_session, 10)
+
+    retried = _refresh(client, first)
+
+    assert retried.status_code == 200
+    assert _me(client, other_device["access_token"]).status_code == 200
+    assert _refresh(client, retried.json()["refresh_token"]).status_code == 200
+
+
+def test_a_third_use_after_the_replacement_was_used_revokes_everything(
+    client, db_session, accounts,
+):
+    first = accounts["doctor"]["refresh_token"]
+    rotated = _refresh(client, first)
+    assert _refresh(client, rotated.json()["refresh_token"]).status_code == 200
+    _minutes_later(db_session, 10)
+
+    assert _refresh(client, first).status_code == 401
+    assert _me(client, accounts["doctor"]["access_token"]).status_code == 401
+
+
+def test_a_thief_and_the_device_cannot_take_the_session_in_turns(client, db_session, accounts):
+    """A copy of a token the device already rotated wins once, while the
+    device's new token is unused; the device's next refresh then shows two
+    copies, and every session ends, the thief's included."""
+    stolen = accounts["doctor"]["refresh_token"]
+    device = _refresh(client, stolen).json()  # the device rotates; its new token is unused
+    _minutes_later(db_session, 30)
+
+    thief = _refresh(client, stolen)
+    assert thief.status_code == 200
+
+    assert _refresh(client, device["refresh_token"]).status_code == 401
+    assert _refresh(client, thief.json()["refresh_token"]).status_code == 401
+    assert _me(client, thief.json()["access_token"]).status_code == 401
+
+
+def test_a_shorter_grace_can_be_configured(client, db_session, accounts, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "REFRESH_RETRY_GRACE_SECONDS", 120)
     first = accounts["doctor"]["refresh_token"]
     assert _refresh(client, first).status_code == 200
     _after_the_grace_period(db_session)
 
     assert _refresh(client, first).status_code == 401
     assert _me(client, accounts["doctor"]["access_token"]).status_code == 401
+
+
+def test_the_default_grace_is_the_life_of_a_refresh_token():
+    from app.core.config import settings
+
+    assert settings.REFRESH_RETRY_GRACE_SECONDS == settings.REFRESH_TOKEN_EXPIRE_MINUTES * 60
 
 
 def test_a_logged_out_refresh_token_gets_no_grace(client, db_session, accounts):
