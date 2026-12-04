@@ -22,6 +22,7 @@ from app.schemas.patient import (
 )
 from app.services.patient_service import (
     ConcurrentSyncError,
+    DeviceRetiredError,
     IdentityMismatchError,
     _find_patient_for_sync,
     create_or_update_patient,
@@ -230,6 +231,20 @@ def test_new_patient_on_a_retired_patient_device_is_refused(client, db_session):
     assert response.status_code == 409
     assert response.json()["code"] == "device_retired"
     assert db_session.query(Patient).count() == 0
+
+
+def test_the_write_still_refuses_a_device_retired_after_the_pre_check(db_session):
+    """/sync refuses a retired device before the LLM (check_sync_admissible), but
+    the write is what decides: a retirement committed in between is caught there."""
+    db_session.add(RetiredDeviceUid(
+        device_uid="UID-PERDIDA", patient_id="otro-paciente", reason="lost", device_role="patient",
+    ))
+    db_session.commit()
+
+    with pytest.raises(DeviceRetiredError):
+        create_or_update_patient(
+            db_session, PatientFullRecord(**_payload(device_uid="UID-PERDIDA")), "org-1",
+        )
 
 
 def test_stale_merge_unites_background_lists():

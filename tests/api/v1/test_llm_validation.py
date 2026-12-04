@@ -233,3 +233,47 @@ class TestGeminiHappyPathValidation:
 
         assert result["icd10Code"] == "E11"
         assert result["icd11Code"] is None
+
+# ============================================================================
+# What a failed call logs (backend audit 2026-11-30,
+# be-30nov26-vertex-bloqueado-por-facturacion-todo-r69)
+# ============================================================================
+
+
+def _permission_denied():
+    from google.genai import errors
+
+    return errors.ClientError(403, {"error": {
+        "code": 403,
+        "status": "PERMISSION_DENIED",
+        "message": "There are issues with your billing account. Notas: fiebre y tos",
+    }})
+
+
+@pytest.mark.parametrize("method, args, line", [
+    ("extract_diagnoses", ("fiebre y tos", "p", "s", "t"), "Error extracting diagnoses"),
+    ("code_family_history_item", ("Diabetes",), "Error coding family history"),
+    ("code_chronic_condition", ("Asma",), "Error coding chronic condition"),
+])
+def test_a_permission_denied_call_logs_its_status(method, args, line, caplog):
+    import logging
+
+    with patch("app.services.llm.gemini.genai"):
+        service = GeminiMedicalCodingService(model_name="test-model", project_id="test")
+    service._call = MagicMock(side_effect=_permission_denied())
+    logger = logging.getLogger("app.services.llm.gemini")
+    logger.addHandler(caplog.handler)
+    caplog.set_level(logging.ERROR, logger="app.services.llm.gemini")
+    try:
+        getattr(service, method)(*args)
+    finally:
+        logger.removeHandler(caplog.handler)
+
+    assert f"{line} with Gemini: ClientError code=403 status=PERMISSION_DENIED" in caplog.text
+    assert "billing" not in caplog.text and "fiebre" not in caplog.text
+
+
+def test_any_other_failure_logs_only_its_type():
+    from app.services.llm.gemini import _failure
+
+    assert _failure(ValueError("notas del paciente")) == "ValueError"

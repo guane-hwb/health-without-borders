@@ -854,6 +854,66 @@ def get_stored_record_for_sync(
     return existing.id, copy.deepcopy(existing.full_record_json or {})
 
 
+def check_sync_admissible(db: Session, patient_in: PatientFullRecord) -> None:
+    """
+    Refuse, before any LLM call, a payload the write is certain to refuse.
+
+    The guards live in ``create_or_update_patient``, which runs after the LLM
+    has coded the new visits: a payload refused there had already sent its
+    clinical notes to the model for a record that is never kept (backend audit
+    2026-11-30, be-30nov26-notas-al-llm-antes-de-las-guardas, PoC-3). This
+    repeats the guards that need nothing the LLM produces, raising the same
+    errors.
+
+    Read only and without locks, so it is a pre-check, not the decision: the
+    write repeats every guard under its locks. It refuses only what the write
+    would refuse with the same data; where the outcome depends on whether the
+    copy is stale, it lets the payload through.
+    """
+    existing = _find_patient_for_sync(db, patient_in.patientId, patient_in.device_uid)
+    if existing is None:
+        _ensure_device_uid_available(db, patient_in.device_uid)
+        if _retired_uids(db, {patient_in.device_uid}):
+            raise DeviceRetiredError("This device tag was retired.")
+        identification = patient_in.patientInfo.identification
+        document_type = identification.documentType.value
+        if document_type not in UNIDENTIFIED_DOCUMENT_TYPES and get_patient_by_document(
+            db, document_type, identification.documentNumber
+        ) is not None:
+            raise DuplicateIdentityError(
+                "A patient is already registered with this identity document."
+            )
+        return
+
+    if existing.frontend_patient_id != patient_in.patientId and not _same_person(
+        existing, patient_in
+    ):
+        raise IdentityMismatchError(
+            "This device tag is registered to a patient with a different identity."
+        )
+
+    # A new patient device for this record, when the copy cannot be stale (a
+    # stale copy keeps the stored device, and the write does not check it).
+    current_version = existing.record_version or 1
+    if (
+        patient_in.device_uid
+        and patient_in.device_uid != existing.device_uid
+        and (patient_in.baseVersion is None or patient_in.baseVersion >= current_version)
+        and not _retired_uids(db, _payload_device_uids(patient_in))
+    ):
+        _ensure_device_uid_available(db, patient_in.device_uid, exclude_patient_id=existing.id)
+
+
+def _payload_device_uids(patient_in: PatientFullRecord) -> set[str]:
+    """Every patient and guardian device UID the payload carries."""
+    guardian2 = patient_in.guardian2Info
+    return {
+        (patient_in.device_uid or "").strip(),
+        (patient_in.guardianInfo.device_uid or "").strip(),
+        ((guardian2.device_uid if guardian2 else None) or "").strip(),
+    } - {""}
+
+
 def _as_utc(value: datetime) -> datetime:
     # SQLite gives back naive datetimes; PostgreSQL keeps the zone.
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
