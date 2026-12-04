@@ -60,9 +60,12 @@ gcloud services enable \
     artifactregistry.googleapis.com \
     cloudbuild.googleapis.com \
     healthcare.googleapis.com \
-    secretmanager.googleapis.com
+    secretmanager.googleapis.com \
+    containerscanning.googleapis.com
 
 ```
+
+`containerscanning.googleapis.com` scans every image pushed to Artifact Registry for known vulnerabilities (§ 7, "The container image"). Billing starts when it is enabled: USD 0.26 per new image (each digest is scanned and charged once), so in practice one charge per deployment.
 
 ---
 
@@ -235,6 +238,41 @@ gcloud artifacts repositories create <REPO_NAME> \
 
 ```
 
+**3. Image cleanup policy.** Every deployment pushes a new image, and nothing removes the old ones. Without a policy the repository only grows: the pilot reached 161 images and 28 GB in nine months. Keep a month of images and, in any case, the ten most recent:
+
+```bash
+cat > cleanup-policy.json <<'JSON'
+[
+  {
+    "name": "delete-older-than-30-days",
+    "action": {"type": "Delete"},
+    "condition": {"tagState": "any", "olderThan": "30d"}
+  },
+  {
+    "name": "keep-10-most-recent",
+    "action": {"type": "Keep"},
+    "mostRecentVersions": {"packageNamePrefixes": ["hwb-backend"], "keepCount": 10}
+  }
+]
+JSON
+
+gcloud artifacts repositories set-cleanup-policies <REPO_NAME> \
+    --location=<REGION> \
+    --policy=cleanup-policy.json \
+    --no-dry-run
+```
+
+A keep rule wins over a delete rule, so the ten most recent images stay even after a month without deployments. Google applies the policy on its own schedule, which can take up to a day after a change. To preview first, use `--dry-run`: deletions are then only logged.
+
+**Rolling back.** A Cloud Run revision whose image was deleted cannot be rolled back to. With this policy that is any revision older than 30 days that is not among the ten most recent images. To roll back further, rebuild that commit.
+
+**4. Vulnerability scanning** is on for a new repository once `containerscanning.googleapis.com` is enabled (§ 2). Check it with:
+
+```bash
+gcloud artifacts repositories describe <REPO_NAME> --location=<REGION> \
+    --format="value(vulnerabilityScanningConfig.enablementState)"   # SCANNING_ACTIVE
+```
+
 ---
 
 ## 6. Initial Manual Deployment (Bootstrap)
@@ -306,6 +344,8 @@ Create a trigger for merges/pushes to `develop`:
 ### The container image
 
 - **Base image pinned by digest.** Both stages of the `Dockerfile` use `PYTHON_IMAGE`, `python:3.11-slim@sha256:…`. A rebuild of the same commit gets the same system packages, and new ones arrive only when the digest changes. To take security updates, run `docker pull python:3.11-slim`, read the digest it reports (`docker image inspect python:3.11-slim --format '{{index .RepoDigests 0}}'`), and change it in a pull request. Do this at least once a month, or when a vulnerability report names a package of the image.
+- **Vulnerability scanning** (pilot: on since 2026-12-04). Artifact Registry scans each image when it is pushed, then keeps its results up to date with newly published vulnerabilities as long as the image has been pulled within the last 30 days. Older results go stale. Images pushed before scanning was enabled are not scanned. The results are in the console: Artifact Registry → `hwb-repo` → `hwb-backend` → the image → **Vulnerabilities**. Alternatively, run `gcloud artifacts docker images describe <IMAGE>@<DIGEST> --show-package-vulnerability`. A fixable `CRITICAL` or `HIGH` finding in an operating system package is the signal to update the base image digest (previous bullet); a finding in a Python package means updating `uv.lock`.
+- **Cleanup policy** (pilot: on since 2026-12-04). `hwb-repo` deletes images older than 30 days and always keeps the 10 most recent (§ 5). Roll back only to recent revisions.
 - **Read-only code.** The code and the virtualenv belong to `root`; the process runs as `appuser` (uid 10001) and can read them but not change them. The app writes nothing under `/app`.
 - **No test database.** Step 1 of `cloudbuild.yaml` runs the tests with SQLite in `/tmp`, and `.dockerignore` excludes `*.db`, so the file the tests leave never reaches the image.
 
