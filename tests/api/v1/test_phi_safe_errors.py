@@ -135,6 +135,13 @@ def test_unhandled_error_is_a_json_500_without_details(db_session, monkeypatch):
     assert body["detail"] == "Internal Server Error"
     assert len(body["error_id"]) == 12
     assert SYNTHETIC_NAME not in response.text
+    # The handler runs outside SecurityHeadersMiddleware, so it sets them
+    # itself (be-30nov26-500-sin-cabeceras-de-seguridad).
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert response.headers["strict-transport-security"] == "max-age=31536000"
 
 
 @pytest.mark.anyio
@@ -321,3 +328,35 @@ def test_scan_uid_filter_leaves_a_non_text_message_alone():
 
     assert ScanUidAccessFilter().filter(record) is True
     assert record.msg is message
+
+
+# ---------------------------------------------------------------------------
+# Model reprs (be-30nov26-repr-de-modelos-con-documento-y-uid)
+# ---------------------------------------------------------------------------
+
+
+def test_model_reprs_carry_no_phi():
+    """A log line that formats one of these rows must not carry a document or a UID."""
+    from app.db.models import EmergencyAccessLog, Patient, RetiredDeviceUid
+
+    patient = Patient(
+        id="pat-1",
+        frontend_patient_id="front-1",
+        document_type="CC",
+        document_number="1234567890",
+        organization_id="org-1",
+    )
+    retired = RetiredDeviceUid(
+        id="ret-1", device_uid="04A1B2C3", patient_id="pat-1",
+        reason="lost", device_role="guardian",
+    )
+    emergency = EmergencyAccessLog(
+        id="em-1", client_event_id="evt-1", patient_uid="04D4E5F6",
+        reason="guardian_absent_offline",
+    )
+
+    assert repr(patient) == "<Patient(id=pat-1, org=org-1)>"
+    assert "04A1B2C3" not in repr(retired)
+    assert "ret-1" in repr(retired)
+    assert "04D4E5F6" not in repr(emergency)
+    assert "em-1" in repr(emergency)

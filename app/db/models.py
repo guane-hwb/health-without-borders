@@ -229,7 +229,9 @@ class Patient(Base):
     )
 
     def __repr__(self):
-        return f"<Patient(id={self.id}, frontend_id={self.frontend_patient_id}, doc={self.document_type}-{self.document_number}, org={self.organization_id})>"
+        # Internal ids only: a log line that formats a Patient must not carry
+        # the document number.
+        return f"<Patient(id={self.id}, org={self.organization_id})>"
 
 
 class NfcKey(Base):
@@ -529,7 +531,7 @@ class RetiredDeviceUid(Base):
 
     def __repr__(self):
         return (
-            f"<RetiredDeviceUid(device_uid={self.device_uid}, "
+            f"<RetiredDeviceUid(id={self.id}, "
             f"patient_id={self.patient_id}, role={self.device_role}, "
             f"reason={self.reason})>"
         )
@@ -657,8 +659,8 @@ class EmergencyAccessLog(Base):
 
     def __repr__(self):
         return (
-            f"<EmergencyAccessLog(client_event_id={self.client_event_id}, "
-            f"patient_uid={self.patient_uid}, reason={self.reason})>"
+            f"<EmergencyAccessLog(id={self.id}, "
+            f"client_event_id={self.client_event_id}, reason={self.reason})>"
         )
 
 

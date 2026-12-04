@@ -20,7 +20,7 @@ from app.core.nfc_startup import prepare_nfc_keyring_at_startup
 from app.core.rate_limit import limiter
 from app.core.request_limits import BodySizeLimitMiddleware
 from app.core.security import report_weak_secret_key_at_startup
-from app.core.security_headers import SecurityHeadersMiddleware
+from app.core.security_headers import ALWAYS, NO_STORE, SecurityHeadersMiddleware
 from app.db.migrations import run_migrations_at_startup
 from app.db.schema_check import report_schema_drift_at_startup
 from app.services.terminology import terminology
@@ -109,9 +109,14 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
         route.path if route else "unknown",
         type(exc).__name__,
     )
+    # Starlette runs this handler in ServerErrorMiddleware, outside
+    # SecurityHeadersMiddleware, so the 500 carries the headers itself.
     return JSONResponse(
         status_code=500,
         content={"detail": "Internal Server Error", "error_id": error_id},
+        headers={
+            name.decode(): value.decode() for name, value in (*ALWAYS, NO_STORE)
+        },
     )
 
 

@@ -181,6 +181,9 @@ class Settings(BaseSettings):
     LOGIN_DELAY_BASE_SECONDS: int = 60
     LOGIN_DELAY_MAX_SECONDS: int = 900
     RATE_LIMIT_PATIENT_SEARCH: str = "30/minute"
+    # Per signed-in user, on the two NFC telemetry uploads. The app sends one
+    # batch per sync; a refused batch stays pending on the device.
+    RATE_LIMIT_NFC_TELEMETRY: str = "60/minute"
     # Number of trusted reverse proxies that append to X-Forwarded-For.
     # The client IP is read from the entry these proxies added, never from
     # the client-controlled leftmost value. Set to match the deployment

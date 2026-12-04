@@ -363,3 +363,45 @@ def test_integrity_errors_name_the_constraints_the_code_expects(api, staff, db):
             db.execute(text(statement), {"org": org, "uid": UID, "pid": MOCK_PATIENT_PAYLOAD["patientId"]})
         db.rollback()
         assert violates(caught.value, constraint, columns)
+
+
+def test_key_version_usage_is_aggregated_in_postgres(api, staff, monkeypatch):
+    """
+    be-30nov26-telemetria-nfc-sin-tope-de-volumen: the usage report groups in
+    SQL. A chip that moved to version 1 counts there, even with an older
+    client timestamp; version 0 keeps its veto while its sighting is recent.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "NFC_KEK", "")
+    monkeypatch.setattr(settings, "NFC_MASTER_KEY", "11" * 32)
+    monkeypatch.setenv("NFC_KEY_V1", "22" * 32)
+    now = datetime.now(timezone.utc)
+
+    def report(uid, version, days_ago):
+        response = api.post(
+            "/api/v1/patients/nfc-key-versions",
+            headers=staff["tokens"]["doc_b"]["headers"],
+            json={"entries": [{
+                "device_uid": uid, "key_version": version,
+                "observed_at": (now - timedelta(days=days_ago)).isoformat(),
+            }]},
+        )
+        assert response.json()["stored"] == 1
+
+    report("04:AA", 0, days_ago=1)
+    report("04:AA", 1, days_ago=30)  # migrated; the phone's clock is behind
+    report("04:BB", 0, days_ago=2)
+
+    usage = api.get(
+        "/api/v1/patients/nfc-key-versions/usage?window_days=10",
+        headers=staff["tokens"]["sa"]["headers"],
+    ).json()
+
+    counts = {(c["key_version"], c["device_role"]): c["devices"] for c in usage["counts"]}
+    assert counts == {(0, "patient"): 1, (1, "patient"): 1}
+    # Version 1 was last seen 30 days ago by the device's clock: outside a
+    # 10-day window. Version 0 was seen yesterday: vetoed.
+    assert usage["retirable_versions"] == [1]

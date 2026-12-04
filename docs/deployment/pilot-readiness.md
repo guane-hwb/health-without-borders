@@ -15,7 +15,7 @@ Before onboarding a pilot site, verify that all cloud infrastructure is operatio
 | Cloud SQL instance running | `gcloud sql instances describe <INSTANCE>` shows `RUNNABLE` | [GCP Deployment](../infrastructure/gcp-deploy.md) |
 | FHIR Store accessible | Healthcare API dashboard shows the store with R4, referential integrity enabled | [FHIR Store Configuration](../infrastructure/healthcare-api.md) |
 | Cloud Run service healthy | `GET /health-check` returns `200 OK` | [GCP Deployment](../infrastructure/gcp-deploy.md) |
-| Secret Manager configured | `hwb-db-pass`, `hwb-secret-key`, `hwb-nfc-master-key` and `nfc-kek` exist and are bound to Cloud Run | [GCP Deployment § Security](../infrastructure/gcp-deploy.md#4-security-secret-manager-setup) |
+| Secret Manager configured | The service mounts exactly `hwb-db-pass`, `hwb-secret-key` and `nfc-kek` (`gcloud run services describe` lists `DB_PASS`, `SECRET_KEY`, `NFC_KEK` as secrets). `hwb-nfc-master-key` is no longer mounted: version 0 lives wrapped under `NFC_KEK` in the database | [GCP Deployment § Security](../infrastructure/gcp-deploy.md#4-security-secret-manager-setup) |
 | CI/CD pipeline green | Latest Cloud Build on `develop` succeeded (lint + tests + deploy) | [QA & PR Workflow](../development/qa-plan.md) |
 | ICD-10/11 terminology loaded | Application startup logs show `"Terminology loaded: N ICD-10 codes, M ICD-11 codes"` | [AI & NLP Integration § Terminology](../architecture/ai-integration.md#5-terminology-validation) |
 
@@ -77,8 +77,8 @@ Before going live with real patients, validate the full pipeline with synthetic 
 4. Sync the patient to the backend.
 5. Verify in the backend logs or FHIR Store that:
    - Two FHIR bundles were generated (RDA-Paciente + RDA-Consulta).
-   - ICD-10/11 codes were assigned by the LLM and validated against the Vulcano catalog.
-   - The bundles passed FHIR Store validation.
+   - ICD-10/11 codes were assigned by the LLM and validated against the Vulcano catalog. A diagnosis coded `R69` with `ai_fallback` means the LLM call failed: the log line `Error … with Gemini: ClientError code=403 status=PERMISSION_DENIED` gives the cause (that one: the project's billing is not in good standing). Do not go live while every visit falls back to `R69`.
+   - The bundles were accepted by the FHIR Store (`fhir_status: "success"`). The store checks base FHIR R4 only, not the RDA profiles; profile conformance is checked in CI (§ 5).
 
 ### 4.2. NFC round-trip test
 

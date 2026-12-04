@@ -50,6 +50,33 @@ def _get_real_client_ip(request: Request) -> str:
     return request.client.host if request.client else "127.0.0.1"
 
 
+def user_or_client_ip(request: Request) -> str:
+    """
+    Rate-limit key for routes that require a signed-in user: the user id in
+    the bearer token, so phones sharing one connection (a brigade behind a
+    single hotspot) do not share a limit. Falls back to the client IP when
+    the request carries no valid token.
+
+    The limit is checked after FastAPI has resolved the route's dependencies,
+    so by then ``get_current_user`` has already refused an invalid or revoked
+    token; the token is verified again here only to read its subject.
+    """
+    from jwt import PyJWTError
+
+    from app.core.security import decode_token
+
+    auth = request.headers.get("authorization", "")
+    scheme, _, token = auth.partition(" ")
+    if scheme.lower() == "bearer" and token:
+        try:
+            subject = decode_token(token).get("sub")
+        except PyJWTError:
+            subject = None
+        if subject:
+            return f"user:{subject}"
+    return _get_real_client_ip(request)
+
+
 def _build_limiter():
     """
     Build the SlowAPI limiter with the best available backend.
