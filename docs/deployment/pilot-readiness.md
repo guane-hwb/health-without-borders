@@ -107,12 +107,13 @@ The synthetic payloads in `tests/contract/fixtures/` (shaped exactly as the app 
 
 ## 5. FHIR Compliance Verification
 
-The system generates FHIR R4 RDA bundles aligned with [IG RDA v0.8.1](https://vulcano.ihcecol.gov.co/guia/). Before pilot launch, verify:
+The system generates FHIR R4 RDA bundles for the [RDA implementation guide 1.0.3](https://vulcano.ihcecol.gov.co/) (`minsalud.fhir.co.rda`). Before pilot launch, verify:
 
 | Check | How to verify |
 |---|---|
 | RDA-Paciente has 4 sections | Inspect bundle: chronic conditions, allergies, medications, family history. Empty sections have `emptyReason`. |
 | RDA-Consulta has 9 sections | Inspect bundle: payer, demographics, incapacity, diagnoses, allergies, risk factors, prescriptions, orders (emptyReason), documents (emptyReason). |
+| Bundles conform to the RDA profiles | The CI job «RDA profiles (HL7 validator)» is green on the deployed commit ([FHIR RDA Architecture § 5.1](../architecture/fhir-rda.md#51-profile-validation-in-ci)). The FHIR Store itself checks base R4 only. |
 | Bundle passes GCP FHIR Store | Sync a patient and confirm `fhir_status: "success"` in the response. |
 | ICD-10 codes are valid | Check application logs for `"ICD-10 code ... not found in Vulcano catalog"` warnings. Any such warning means the LLM generated an invalid code that was replaced with R69. Occasional R69 fallbacks are acceptable; frequent ones indicate a prompt or catalog issue. |
 | ICD-10 codes use no-dot format | Inspect a few generated codes in the bundle — they should be in the format `A099`, not `A09.9`. |

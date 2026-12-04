@@ -114,6 +114,18 @@ The Google Cloud Healthcare API FHIR Store validates these constraints before ac
 2. **Composition sections**: Each section must have `text`, `entry` (non-empty), or nested `section`. Empty sections use `emptyReason` + a minimal `text` div.
 3. **Referential integrity**: All `reference` fields must resolve to an entry within the bundle.
 
+### 5.1. Profile Validation in CI
+
+The FHIR Store checks base R4 only (§ 7), so a bundle it accepts is not necessarily what the RDA profiles ask for. The CI job **RDA profiles (HL7 validator)** closes that gap: it builds synthetic bundles from the app-shaped contract fixtures (`scripts/rda_validation/build_sample_bundles.py`), downloads the guide's conformance resources from Vulcano (`scripts/rda_validation/fetch_guide.sh`, guide `minsalud.fhir.co.rda` 1.0.3), and runs the official HL7 validator (`validator_cli.jar`, pinned version and SHA-256) against them. The bundles and the validator's report are kept as a build artifact for 7 days.
+
+**Known errors.** The first run (2026-12-03) found 75 distinct errors that predate the check: the bundles follow the Ministry's Postman collection v1.4, and the guide 1.0.3 asks for more or for something else in several places (bundle identifier system, entry slices, `Patient.contact`, required disability extension, `Practitioner.active` and `qualification`, `Encounter.serviceType` and `reasonCode`, `ConditionRDA` fixed to `confirmed` while AI diagnoses are sent as `provisional`…). They are listed, normalised, in `scripts/rda_validation/known_errors.txt`. The job fails on any error that is not in that list, so the bundles cannot get worse; a listed error that no longer occurs is reported so its line is removed. Some of them need product decisions before they can be fixed.
+
+- The guide is published under CC BY-NC-SA 4.0, which the DPG Standard does not accept as an open license, so it is downloaded on every run and never committed.
+- Vulcano has no `package.tgz`: the script reads the list of resources from its artifacts page and fetches each one. It fails if the online version is not the one HWB targets, so a new guide is a deliberate change.
+- There is no terminology server (`-tx n/a`): codes from the guide's own code systems are checked against the downloaded ones; LOINC, SNOMED CT and ICD are not.
+
+**Encounter diagnoses.** `EncounterAmbulatoryRDA` slices `Encounter.diagnosis` by `rank`, closed: `MainDiagnosis` (rank 1, role `8319008` «diagnóstico primario», with the RIPS type of the principal diagnosis) and `Comorbidity-1` to `Comorbidity-3` (ranks 2–4, role `398192003` «comorbilidades»). At most four fit. A visit with more still gets a `Condition` for each in the composition; the Encounter lists the first four and the log says so.
+
 ---
 
 ## 6. AI-Powered Medical Coding
@@ -141,7 +153,7 @@ Current setup in `hwb-fhir-store`:
 | Resource versioning | Enabled | Maintains audit trail per Res. 1888 Art. 6 |
 | Strict search | Disabled | Lenient mode for development |
 | Complex reference analysis | Enabled | Needed for extensions with references |
-| Profile validation | Disabled (pending IG import) | Will enable after importing RDA profiles |
+| Profile validation | Disabled | Done in CI instead, against the guide 1.0.3 (§ 5.1) |
 
 ---
 

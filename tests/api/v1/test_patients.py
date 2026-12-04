@@ -39,7 +39,7 @@ class MockUnauthorized:
     organization_id = "org-123"
 
 
-# RDA-compliant mock payload (Resolution 1888/2025 + IG RDA v0.8.1 / schema v3.0)
+# RDA-compliant mock payload (Resolution 1888/2025 + RDA guide 1.0.3 / schema v3.0)
 MOCK_PATIENT_PAYLOAD = {
     "patientId": "TEST-UNIT-001",
     "device_uid": "04:A2:TEST:UID",

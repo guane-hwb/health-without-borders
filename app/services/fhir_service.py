@@ -1,5 +1,5 @@
 """
-FHIR RDA Service — Resolution 1888/2025 + IG RDA v0.8.1 Full Compliance
+FHIR RDA Service — Resolution 1888/2025 + RDA implementation guide 1.0.3
 
 REWRITTEN v3.0 to match field-by-field with the official MinSalud Postman
 collection v1.4 (InteropAPI_Minsalud_Sandbox_-_Prestadores_v_1_4).
@@ -195,13 +195,15 @@ def _sex_to_gender_group(sex: BiologicalSex) -> ColombianGenderGroup:
 
 
 def _gender_group_display(gg: ColombianGenderGroup) -> str:
-    return {"01": "Hombre", "02": "Mujer", "03": "Indeterminado"}.get(gg.value, "Indeterminado")
+    return {"01": "Hombre", "02": "Mujer", "03": "Indeterminado o Intersexual"}.get(
+        gg.value, "Indeterminado o Intersexual"
+    )
 
 
 def _allergy_category_display(cat: AllergyCategory) -> str:
     return {
         "01": "Medicamento", "02": "Alimento", "03": "Sustancia del ambiente",
-        "04": "Sustancia en contacto con la piel", "05": "Picadura de insectos", "06": "Otra",
+        "04": "Sustancia que entran en contacto con la piel", "05": "Picadura de insectos", "06": "Otra",
     }.get(cat.value, "Otra")
 
 
@@ -226,8 +228,8 @@ def _guardian_relationship_text(guardian) -> str:
 
 def _diag_type_display(dt: DiagnosisType) -> str:
     return {
-        "01": "Impresión diagnóstica", "02": "Confirmado Nuevo", "03": "Confirmado Repetido",
-    }.get(dt.value, "Impresión diagnóstica")
+        "01": "Impresión Diagnóstica", "02": "Confirmado Nuevo", "03": "Confirmado Repetido",
+    }.get(dt.value, "Impresión Diagnóstica")
 
 
 def _risk_factor_display(rf_type: RiskFactorType) -> str:
@@ -243,7 +245,7 @@ def _zone_display(code: str) -> str:
 
 def _doc_type_display(code: str) -> str:
     return {
-        "CC": "Cédula ciudadanía", "TI": "Tarjeta de identidad",
+        "CC": "Cédula ciudadanía", "TI": "Tarjeta de Identidad",
         "RC": "Registro civil", "CE": "Cédula de extranjería",
         "PA": "Pasaporte", "CN": "Certificado de nacido vivo",
         "CD": "Carné diplomático", "SC": "Salvoconducto de permanencia",
@@ -255,12 +257,23 @@ def _doc_type_display(code: str) -> str:
 
 
 def _modality_display(code: str) -> str:
-    return {"01": "Intramural", "02": "Extramural domiciliaria",
-            "03": "Extramural jornada de salud", "04": "Telemedicina"}.get(code, "")
+    # CodeSystem ColombianTechModality of the RDA guide 1.0.3; the codes are
+    # CareModality's (Res. 866/2021 Elem. 18.1).
+    return {
+        "01": "Intramural",
+        "02": "Extramural unidad móvil",
+        "03": "Extramural domiciliaria",
+        "04": "Extramural jornada de salud",
+        "05": "Extramural (atención pre hospitalaria o transporte asistencial)",
+        "06": "Telemedicina interactiva",
+        "07": "Telemedicina no interactiva",
+        "08": "Telemedicina - Telexperticia",
+        "09": "Telemedicina - Telemonitoreo",
+    }.get(code, "")
 
 
 def _service_group_display(code: str) -> str:
-    return {"01": "Consulta externa", "02": "Apoyo diagnóstico",
+    return {"01": "Consulta externa", "02": "Apoyo diagnóstico y complementación terapéutica",
             "03": "Internación", "04": "Quirúrgico", "05": "Atención inmediata"}.get(code, "")
 
 
@@ -852,6 +865,39 @@ def _icd_coding(icd10: str, icd11: Optional[str], fallback_display: Optional[str
     return coding
 
 
+#: EncounterAmbulatoryRDA (guide 1.0.3) slices Encounter.diagnosis by rank,
+#: closed: MainDiagnosis (rank 1, ColombianDiagnosisRole 8319008) and
+#: Comorbidity-1..3 (ranks 2-4, 398192003). No more than four fit; every
+#: diagnosis still gets its Condition in the composition.
+MAX_ENCOUNTER_DIAGNOSES = 4
+
+
+def _encounter_diagnosis(index: int, condition_id: str,
+                         diagnosis_type: DiagnosisType) -> Dict[str, Any]:
+    """Encounter.diagnosis entry ``index`` (0-based), as the guide's slices say."""
+    if index == 0:
+        return {
+            "id": "MainDiagnosis",
+            # The RIPS type is the principal diagnosis's (TipoDiagnosticoPrincipal).
+            "extension": [{
+                "url": EXT_DIAG_TYPE,
+                "valueCoding": {"system": SYSTEM_DIAG_TYPE, "code": diagnosis_type.value,
+                                "display": _diag_type_display(diagnosis_type)},
+            }],
+            "condition": {"reference": _ref(condition_id)},
+            "use": {"coding": [{"system": SYSTEM_DIAG_ROLE, "code": "8319008",
+                                "display": "diagnóstico primario"}]},
+            "rank": 1,
+        }
+    return {
+        "id": f"Comorbidity-{index}",
+        "condition": {"reference": _ref(condition_id)},
+        "use": {"coding": [{"system": SYSTEM_DIAG_ROLE, "code": "398192003",
+                            "display": "comorbilidades"}]},
+        "rank": index + 1,
+    }
+
+
 def _build_condition(diag, patient_id: str, cond_id: str,
                      diagnosis_type: DiagnosisType = DiagnosisType.IMPRESION_DIAGNOSTICA,
                      ) -> Dict[str, Any]:
@@ -1324,18 +1370,14 @@ def build_rda_consulta(patient: PatientFullRecord,
         idx["cond"] += 1
         entries.append({"resource": _build_condition(diag, pat_id, cid, visit.diagnosisType)})
         diag_refs.append({"reference": _ref(cid)})
-        encounter_diagnoses.append({
-            "id": "MainDiagnosis" if i == 0 else f"Diagnosis-{i}",
-            "extension": [{
-                "url": EXT_DIAG_TYPE,
-                "valueCoding": {"system": SYSTEM_DIAG_TYPE, "code": visit.diagnosisType.value,
-                                "display": _diag_type_display(visit.diagnosisType)},
-            }],
-            "condition": {"reference": _ref(cid)},
-            "use": {"coding": [{"system": SYSTEM_DIAG_ROLE, "code": "8319008",
-                                "display": "diagnóstico primario"}]},
-            "rank": i + 1,
-        })
+        if i < MAX_ENCOUNTER_DIAGNOSES:
+            encounter_diagnoses.append(_encounter_diagnosis(i, cid, visit.diagnosisType))
+    if len(visit.diagnosis) > MAX_ENCOUNTER_DIAGNOSES:
+        logger.warning(
+            "Visit has %d diagnoses; the Encounter lists the first %d",
+            len(visit.diagnosis),
+            MAX_ENCOUNTER_DIAGNOSES,
+        )
     if encounter_diagnoses:
         enc_resource["diagnosis"] = encounter_diagnoses
     sections.append(_build_section(

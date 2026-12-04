@@ -13,7 +13,7 @@ import logging
 from typing import List, Optional
 
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
 from app.core.config import settings
 from app.schemas.patient import DiagnosisItem
@@ -92,6 +92,21 @@ def _validate_and_fix_dict(result: dict) -> dict:
         result["icd11Code"] = None
 
     return result
+
+
+def _failure(exc: Exception) -> str:
+    """
+    What a failed call logs: the exception type and, for an API error, its
+    HTTP code and status (PERMISSION_DENIED, RESOURCE_EXHAUSTED…).
+
+    Never the message, which can quote the clinical text sent. The type alone
+    (ClientError) did not say that every call was refused for the project's
+    billing (backend audit 2026-11-30,
+    be-30nov26-vertex-bloqueado-por-facturacion-todo-r69).
+    """
+    if isinstance(exc, errors.APIError):
+        return f"{type(exc).__name__} code={exc.code} status={exc.status}"
+    return type(exc).__name__
 
 
 class GeminiMedicalCodingService:
@@ -178,7 +193,7 @@ class GeminiMedicalCodingService:
             return validated
 
         except Exception as e:
-            logger.error("Error extracting diagnoses with Gemini: %s", type(e).__name__)
+            logger.error("Error extracting diagnoses with Gemini: %s", _failure(e))
             return [_make_fallback_diagnosis("Gemini call failed")]
 
     # -----------------------------------------------------------------
@@ -201,7 +216,7 @@ class GeminiMedicalCodingService:
             return _validate_and_fix_dict(result)
 
         except Exception as e:
-            logger.error("Error coding family history with Gemini: %s", type(e).__name__)
+            logger.error("Error coding family history with Gemini: %s", _failure(e))
             return _make_fallback_dict("Gemini call failed")
 
     # -----------------------------------------------------------------
@@ -224,5 +239,5 @@ class GeminiMedicalCodingService:
             return _validate_and_fix_dict(result)
 
         except Exception as e:
-            logger.error("Error coding chronic condition with Gemini: %s", type(e).__name__)
+            logger.error("Error coding chronic condition with Gemini: %s", _failure(e))
             return _make_fallback_dict("Gemini call failed")
