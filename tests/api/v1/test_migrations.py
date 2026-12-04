@@ -18,7 +18,7 @@ def _engine():
     return create_engine("sqlite://")
 
 
-HEAD = "0013"
+HEAD = "0014"
 
 
 def _upgrade(engine, revision: str) -> None:
@@ -273,3 +273,28 @@ def test_0013_creates_the_write_metrics_table_and_drops_it_on_downgrade():
         command.downgrade(config, "0012")
     assert "nfc_write_metrics" not in inspect(engine).get_table_names()
     assert _version(engine) == "0012"
+
+
+def test_0014_adds_patient_info_versions_and_drops_it_on_downgrade():
+    """Per-group versions of patientInfo: one nullable column, rows untouched."""
+    from alembic import command
+
+    engine = _engine()
+    _upgrade(engine, "0013")
+    assert "patient_info_versions" not in {
+        c["name"] for c in inspect(engine).get_columns("patients")
+    }
+
+    migrations.upgrade_to_head(engine)
+
+    columns = {c["name"]: c for c in inspect(engine).get_columns("patients")}
+    assert columns["patient_info_versions"]["nullable"] is True
+
+    config = migrations.alembic_config()
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0013")
+    assert "patient_info_versions" not in {
+        c["name"] for c in inspect(engine).get_columns("patients")
+    }
+    assert _version(engine) == "0013"

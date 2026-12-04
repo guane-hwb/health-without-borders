@@ -19,6 +19,7 @@ from unittest.mock import patch
 import pytest
 
 from app.core.config import Settings, settings
+from app.db.models import Patient
 from app.schemas.patient import DiagnosisItem
 from app.services.llm import prompts
 from app.services.llm.base import FALLBACK_ICD10_CODE, ai_code_source, fallback_coding
@@ -312,3 +313,113 @@ def test_background_items_without_text_are_not_coded(client, db_session, countin
     assert _sync(client, payload).status_code == 201
 
     assert (counting_llm.family_calls, counting_llm.chronic_calls) == (0, 0)
+
+
+# ---------------------------------------------------------------------------
+# A payload the server refuses sends nothing to the LLM (backend audit
+# 2026-11-30, be-30nov26-notas-al-llm-antes-de-las-guardas, PoC-3)
+# ---------------------------------------------------------------------------
+
+
+def _other_child_on_the_same_device():
+    """Another device registers from scratch a child whose patient device is
+    already someone else's: other patientId, other document."""
+    payload = _visit_payload()
+    payload["patientId"] = "TEST-OTHER-CHILD"
+    payload["patientInfo"]["identification"]["documentNumber"] = "99999999"
+    payload["patientInfo"]["firstName"] = "Otro"
+    payload["medicalHistory"][0]["encounterIdentifier"] = "enc-other-child"
+    return payload
+
+
+def test_a_sync_refused_for_identity_makes_no_llm_call(client, counting_llm):
+    assert _sync(client, _visit_payload()).status_code == 201
+    calls = counting_llm.diagnosis_calls
+
+    for _ in range(3):
+        response = _sync(client, _other_child_on_the_same_device())
+        assert response.status_code == 409
+        assert response.json()["code"] == "identity_mismatch"
+
+    assert counting_llm.diagnosis_calls == calls
+
+
+def test_a_duplicate_identity_makes_no_llm_call(client, counting_llm):
+    assert _sync(client, _visit_payload()).status_code == 201
+    calls = counting_llm.diagnosis_calls
+    payload = _visit_payload()  # same document, new patient and device
+    payload["patientId"] = "TEST-DUPLICATE"
+    payload["device_uid"] = "04:DUPLICATE:UID"
+    payload["medicalHistory"][0]["encounterIdentifier"] = "enc-duplicate"
+
+    response = _sync(client, payload)
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "duplicate_identity"
+    assert counting_llm.diagnosis_calls == calls
+
+
+def test_a_retired_patient_device_makes_no_llm_call(client, db_session, counting_llm):
+    from app.db.models import RetiredDeviceUid
+
+    assert _sync(client, _visit_payload()).status_code == 201
+    patient_id = db_session.query(Patient).one().id
+    db_session.add(RetiredDeviceUid(device_uid="04:RETIRED:UID", patient_id=patient_id,
+                                    reason="lost", device_role="patient"))
+    db_session.commit()
+    calls = counting_llm.diagnosis_calls
+    payload = _other_child_on_the_same_device()
+    payload["device_uid"] = "04:RETIRED:UID"
+    payload["patientInfo"]["identification"]["documentNumber"] = "88888888"
+
+    response = _sync(client, payload)
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "device_retired"
+    assert counting_llm.diagnosis_calls == calls
+
+
+def test_a_new_device_owned_by_another_patient_makes_no_llm_call(client, counting_llm):
+    assert _sync(client, _visit_payload()).status_code == 201
+    other = _other_child_on_the_same_device()
+    other["device_uid"] = "04:OTHER:UID"
+    other["medicalHistory"] = []
+    assert _sync(client, other).status_code == 201
+    calls = counting_llm.diagnosis_calls
+    payload = _visit_payload()  # the first child, moved onto the other's device
+    payload["device_uid"] = "04:OTHER:UID"
+    payload["medicalHistory"][0]["encounterIdentifier"] = "enc-moved"
+
+    response = _sync(client, payload)
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "device_uid_conflict"
+    assert counting_llm.diagnosis_calls == calls
+
+
+def test_a_stale_copy_with_a_taken_device_still_reaches_the_write(client, counting_llm):
+    """Whether the copy is stale decides that guard, so the pre-check lets it
+    through: the write keeps the stored device and saves the visit."""
+    assert _sync(client, _visit_payload()).status_code == 201
+    other = _other_child_on_the_same_device()
+    other["device_uid"] = "04:OTHER:UID"
+    other["medicalHistory"] = []
+    assert _sync(client, other).status_code == 201
+    assert _sync(client, {**_visit_payload(), "baseVersion": 1}).status_code == 201
+    payload = _visit_payload()
+    payload.update(device_uid="04:OTHER:UID", baseVersion=1,
+                   allergies=[])  # older than version 2, and it differs
+    payload["medicalHistory"][0]["encounterIdentifier"] = "enc-stale"
+
+    calls = counting_llm.diagnosis_calls
+
+    response = _sync(client, payload)
+
+    assert response.status_code == 201
+    assert response.json()["conflicts"] == ["stale_payload_base_version"]
+    assert counting_llm.diagnosis_calls == calls + 1
+
+
+def test_a_valid_sync_still_codes_its_new_visit(client, counting_llm):
+    assert _sync(client, _visit_payload()).status_code == 201
+    assert counting_llm.diagnosis_calls == 1
