@@ -195,3 +195,143 @@ def test_no_record_when_the_stored_copy_does_not_validate(client, db_session):
     assert response.status_code == 201
     assert response.json()["conflicts"] == ["stale_payload_base_version"]
     assert response.json()["record"] is None
+
+
+# --- patientInfo on a copy based on an older version (backend audit
+# 2026-11-30, x-30nov26-copia-antigua-revierte-signos-vitales) ---------------
+
+PENICILINA_ONLY = [{"category": "01", "allergen": "Penicilina"}]
+
+
+def _info(**fields):
+    info = deepcopy(MOCK_PATIENT_PAYLOAD["patientInfo"])
+    info.update(fields)
+    return info
+
+
+def _measures(db_session):
+    info = _stored(db_session).full_record_json["patientInfo"]
+    return info.get("muac"), info.get("weight")
+
+
+def test_an_old_copy_does_not_undo_a_newer_measurement(client, db_session):
+    """PoC-1: A registers MUAC 14.0; B measures 11.0 (red) later; A's copy,
+    still on version 1 and otherwise unchanged, syncs afterwards."""
+    _sync(client, patientInfo=_info(muac=14.0, weight=18.4))
+    _sync(client, patientInfo=_info(muac=11.0, weight=16.2), baseVersion=1)
+
+    response = _sync(client, patientInfo=_info(muac=14.0, weight=18.4), baseVersion=1)
+
+    assert response.status_code == 201
+    assert response.json()["conflicts"] == ["patient_info_kept:weight", "patient_info_kept:muac"]
+    assert _measures(db_session) == (11.0, 16.2)
+    # The device gets the server's copy back, to show it and rewrite its chips.
+    assert response.json()["record"]["patientInfo"]["muac"] == 11.0
+
+
+def test_a_measurement_on_an_old_copy_applies_when_the_server_did_not_change_it(
+    client, db_session,
+):
+    """The opposite case, which the audit's own proposal broke: A measures red
+    offline on version 1 while B only added an allergy."""
+    _sync(client, patientInfo=_info(muac=14.0, weight=18.4))
+    _sync(client, patientInfo=_info(muac=14.0, weight=18.4), allergies=PENICILINA_ONLY,
+          baseVersion=1)
+
+    response = _sync(client, patientInfo=_info(muac=11.0, weight=16.2), baseVersion=1)
+
+    assert response.json()["conflicts"] == ["stale_payload_base_version"]  # the allergy
+    assert _measures(db_session) == (11.0, 16.2)
+    assert _allergens(_stored(db_session).full_record_json["allergies"]) == ["Penicilina"]
+
+
+def test_when_both_changed_a_measurement_the_server_keeps_its_value(client, db_session):
+    """Decided 2026-12-02: the server's value stays and the app is told."""
+    _sync(client, patientInfo=_info(muac=14.0))
+    _sync(client, patientInfo=_info(muac=13.0), baseVersion=1)
+
+    response = _sync(client, patientInfo=_info(muac=11.0), baseVersion=1)
+
+    assert response.json()["conflicts"] == ["patient_info_kept:muac"]
+    assert _measures(db_session)[0] == 13.0
+
+
+def test_a_retry_of_a_saved_measurement_is_no_conflict(client, db_session):
+    _sync(client, patientInfo=_info(muac=14.0))
+    _sync(client, patientInfo=_info(muac=11.0), baseVersion=1)
+
+    retry = _sync(client, patientInfo=_info(muac=11.0), baseVersion=1)
+
+    assert retry.json()["conflicts"] == []
+    assert _measures(db_session)[0] == 11.0
+
+
+def test_a_group_is_kept_whole(client, db_session):
+    """Blood type and its certification, nationality code and name, go together."""
+    _sync(client, patientInfo=_info(bloodType="O+", nationalityCode="VEN",
+                                    nationalityName="Venezuela"))
+    _sync(client, patientInfo=_info(bloodType="A+", nationalityCode="COL",
+                                    nationalityName="Colombia"), baseVersion=1)
+
+    response = _sync(client, patientInfo=_info(bloodType="O+", nationalityCode="VEN",
+                                               nationalityName="Venezuela"), baseVersion=1)
+
+    assert response.json()["conflicts"] == [
+        "patient_info_kept:bloodType", "patient_info_kept:nationality",
+    ]
+    info = _stored(db_session).full_record_json["patientInfo"]
+    assert (info["bloodType"], info["nationalityCode"], info["nationalityName"]) == (
+        "A+", "COL", "Colombia",
+    )
+
+
+def test_a_certified_blood_type_reports_its_own_conflict_only(client, db_session):
+    _sync(client)
+    _sync(client, patientInfo=_info(bloodType="A+", isBloodTypeCertified=True), baseVersion=1)
+
+    response = _sync(client, patientInfo=_info(bloodType="O+", isBloodTypeCertified=True),
+                     baseVersion=1)
+
+    assert response.json()["conflicts"] == ["blood_type_certified_not_changed"]
+
+
+def test_without_base_version_the_copy_still_applies(client, db_session):
+    """The server cannot tell such a copy's age: patientInfo applies as before."""
+    _sync(client, patientInfo=_info(muac=14.0))
+    _sync(client, patientInfo=_info(muac=11.0), baseVersion=1)
+
+    response = _sync(client, patientInfo=_info(muac=14.0))
+
+    assert response.json()["conflicts"] == []
+    assert _measures(db_session)[0] == 14.0
+
+
+def test_a_record_stored_before_the_versions_behaves_as_before(client, db_session):
+    _sync(client, patientInfo=_info(muac=14.0))
+    _sync(client, patientInfo=_info(muac=11.0), baseVersion=1)
+    patient = _stored(db_session)
+    patient.patient_info_versions = None  # as migration 0014 leaves existing rows
+    db_session.commit()
+
+    response = _sync(client, patientInfo=_info(muac=14.0), baseVersion=1)
+
+    assert response.json()["conflicts"] == []
+    assert _measures(db_session)[0] == 14.0
+
+
+def test_each_save_records_the_version_of_the_groups_it_changed(client, db_session):
+    _sync(client, patientInfo=_info(muac=14.0))
+    assert _stored(db_session).patient_info_versions is None  # a new patient
+
+    _sync(client, patientInfo=_info(muac=12.0, weight=17.0), baseVersion=1)
+    _sync(client, patientInfo=_info(muac=12.0, weight=17.5), baseVersion=2)
+
+    assert _stored(db_session).patient_info_versions == {"muac": 2, "weight": 3}
+
+
+def test_a_missing_certification_flag_counts_as_false():
+    from app.services.patient_service import _patient_info_versions
+
+    assert _patient_info_versions(
+        {"bloodType": "O+"}, {"bloodType": "O+", "isBloodTypeCertified": False}, None, 4,
+    ) == {}

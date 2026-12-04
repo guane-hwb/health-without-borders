@@ -1,5 +1,5 @@
 """
-Patient Schema — Resolution 1888/2025 + IG RDA v0.8.1 Compliance
+Patient Schema — Resolution 1888/2025 + RDA implementation guide 1.0.3
 
 Rewritten to match the official MinSalud Postman collection v1.4 field by field.
 
@@ -482,7 +482,7 @@ class FamilyHistoryItem(BaseModel):
 
 
 class ChronicConditionItem(BaseModel):
-    """Antecedente patológico estructurado — IG RDA v0.8.1 ConditionStatementRDA."""
+    """Antecedente patológico estructurado — IG RDA ConditionStatementRDA."""
     chronicDescription: str = Field(
         ..., description="Descripción de la condición crónica, tal como la registró el profesional"
     )
@@ -991,7 +991,12 @@ class PatientSyncResponse(BaseModel):
             "differ from the stored ones, which a sync never changes. "
             "blood_type_certified_not_changed: the stored blood type is "
             "certified, and the payload sends another one or withdraws the "
-            "certification; neither is applied. The rest of the record was synced."
+            "certification; neither is applied. "
+            "patient_info_kept:<group>: the copy is based on an older "
+            "recordVersion and says otherwise about a part of patientInfo the "
+            "server changed since (weight, height, muac, bloodType, address, "
+            "nationality, ethnicity, disabilityCategory, genderIdentity); the "
+            "server's value stays. The rest of the record was synced."
         ),
     )
     record: Optional[PatientFullRecord] = Field(

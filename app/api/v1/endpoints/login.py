@@ -94,10 +94,18 @@ def _retry_within_grace(db: Session, jti: str, issued_jti: str) -> bool:
     Whether an already rotated refresh token is a retry after a lost response.
 
     On a patchy network the server can rotate the token and the response never
-    arrive; the device then retries with the token it still holds. That is a
-    retry, not theft, when it comes soon after the rotation and the token
-    issued then was never used. The token issued then is revoked in favour of
-    the one issued now, so only one of them stays valid.
+    arrive; the device then retries with the token it still holds, when the
+    signal comes back. That is a retry, not theft, when the token issued then
+    was never used (and within REFRESH_RETRY_GRACE_SECONDS, by default the life
+    of a refresh token). The token issued then is revoked in favour of the one
+    issued now, so only one of them stays valid.
+
+    The token revoked this way is never itself a retry: it is recorded without
+    a replacement. Whoever holds it presents a token that someone else's retry
+    displaced, which means two copies exist, and every session ends. Without
+    this a thief and the device could take the session from each other in
+    turns, each refresh displacing the other's unused token, and the copy would
+    never be detected.
     """
     rotated = db.query(RevokedToken).filter(RevokedToken.jti == jti).one_or_none()
     if rotated is None or rotated.replaced_by_jti is None:
@@ -108,7 +116,7 @@ def _retry_within_grace(db: Session, jti: str, issued_jti: str) -> bool:
     previous_expiry = datetime.now(timezone.utc) + timedelta(
         minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES
     )
-    if not _revoke_once(db, rotated.replaced_by_jti, previous_expiry, replaced_by=issued_jti):
+    if not _revoke_once(db, rotated.replaced_by_jti, previous_expiry):
         return False  # the token issued in its place was already used
     rotated.replaced_by_jti = issued_jti
     return True
@@ -205,9 +213,11 @@ def refresh_access_token(
     legitimate device signs in again, the copy stops working).
 
     Except a retry after a lost response: a rotated token presented again
-    within `REFRESH_RETRY_GRACE_SECONDS` (2 minutes), while the token issued
-    in its place is still unused, gets a new pair. The token issued the first
-    time is revoked in its favour, so only one refresh token stays valid.
+    while the token issued in its place is still unused (within
+    `REFRESH_RETRY_GRACE_SECONDS`, by default the 7 days a refresh token
+    lives) gets a new pair. The token issued the first time is revoked in its
+    favour, so only one refresh token stays valid; presenting that one later
+    is reuse.
 
     **Responses:**
     - `200`: New token pair returned.
@@ -247,7 +257,7 @@ def refresh_access_token(
     issued_jti = security.decode_token(new_refresh)["jti"]
     if not _revoke_once(db, jti, _expiry(exp), replaced_by=issued_jti):
         if _retry_within_grace(db, jti, issued_jti):
-            logger.info("Refresh retried within the grace period jti=%s", jti[:8])
+            logger.info("Refresh retried after a lost response jti=%s", jti[:8])
         else:
             # Someone else holds a copy: every session of the user ends.
             db.rollback()

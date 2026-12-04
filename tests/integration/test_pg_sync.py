@@ -128,6 +128,26 @@ def test_base_version_protects_a_stale_copy(api, staff):
     assert [a["allergen"] for a in _scan(api, doc).json()["allergies"]] == ["Mani"]
 
 
+def test_stale_copy_keeps_the_newer_arm_circumference(api, staff, db):
+    """Audit 2026-11-30 PoC-1: an old copy took MUAC 11.0 back to 14.0."""
+    doc = staff["tokens"]["doc_a"]
+    measured = _payload()
+    measured["patientInfo"].update(muac=14.0, weight=18.4)
+    assert _sync(api, doc, measured).status_code == 201
+    newer = deepcopy(measured)
+    newer["patientInfo"].update(muac=11.0, weight=16.2)
+    assert _sync(api, doc, {**newer, "baseVersion": 1}).status_code == 201
+
+    response = _sync(api, doc, {**measured, "baseVersion": 1})
+
+    assert response.status_code == 201
+    assert response.json()["conflicts"] == ["patient_info_kept:weight", "patient_info_kept:muac"]
+    info = _scan(api, doc).json()["patientInfo"]
+    assert (info["muac"], info["weight"]) == (11.0, 16.2)
+    versions = db.execute(text("SELECT patient_info_versions FROM patients")).scalar_one()
+    assert versions == {"weight": 2, "muac": 2}
+
+
 def test_deleting_a_user_with_audit_rows_is_a_409(api, staff):
     """poc08: the foreign keys from the access log made it a 500."""
     doc, admin = staff["tokens"]["doc_a"], staff["tokens"]["admin_a"]
