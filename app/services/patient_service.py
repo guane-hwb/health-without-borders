@@ -664,6 +664,76 @@ def _stale_rule_changes_nothing(stored_record: dict, incoming_record: dict) -> b
     )
 
 
+#: The parts of patientInfo a copy based on an older recordVersion must not
+#: take back (RULE 1c in create_or_update_patient). Fields that go together (a
+#: value and what qualifies it) form one group, versioned and kept as one. The
+#: identity fields are not here: RULE 1 never lets a sync change them.
+PATIENT_INFO_GROUPS: dict[str, tuple[str, ...]] = {
+    "weight": ("weight",),
+    "height": ("height",),
+    "muac": ("muac",),
+    "bloodType": ("bloodType", "isBloodTypeCertified"),
+    "address": ("address",),
+    "nationality": ("nationalityCode", "nationalityName"),
+    "ethnicity": ("ethnicity", "ethnicCommunity"),
+    "disabilityCategory": ("disabilityCategory",),
+    "genderIdentity": ("genderIdentity",),
+}
+
+
+def _info_value(info: dict, field: str) -> Any:
+    # Records stored before the flag existed lack it; they mean false.
+    if field == "isBloodTypeCertified":
+        return info.get(field) is True
+    return info.get(field)
+
+
+def _group_differs(group: str, a: dict, b: dict) -> bool:
+    return any(
+        _info_value(a, field) != _info_value(b, field) for field in PATIENT_INFO_GROUPS[group]
+    )
+
+
+def _keep_newer_patient_info(
+    stored_info: dict, incoming_info: dict, versions: dict, base_version: int
+) -> list[str]:
+    """
+    Put back, in ``incoming_info``, every group the server changed after
+    ``base_version`` and the copy says otherwise about; return those groups.
+
+    The copy was made before that change, so its value is the one the server
+    replaced: taking it would undo a newer weight or arm circumference recorded
+    by another device (backend audit 2026-11-30,
+    x-30nov26-copia-antigua-revierte-signos-vitales). A group the server has not
+    changed since the base is the device's to change. When both changed it, the
+    server's value stays and the app is told (decided 2026-12-02).
+
+    A group without a version (records stored before 2026-12) counts as
+    unchanged since version 0.
+    """
+    kept = []
+    for group, fields in PATIENT_INFO_GROUPS.items():
+        if versions.get(group, 0) <= base_version:
+            continue
+        if not _group_differs(group, stored_info, incoming_info):
+            continue
+        for field in fields:
+            incoming_info[field] = stored_info.get(field)
+        kept.append(group)
+    return kept
+
+
+def _patient_info_versions(
+    stored_info: dict, saved_info: dict, versions: Optional[dict], new_version: int
+) -> dict:
+    """The versions after a save: each group that changed gets ``new_version``."""
+    updated = dict(versions or {})
+    for group in PATIENT_INFO_GROUPS:
+        if _group_differs(group, stored_info, saved_info):
+            updated[group] = new_version
+    return updated
+
+
 #: The identity fields a sync never changes on a stored patient (RULE 1 in
 #: create_or_update_patient), compared as identity is matched elsewhere.
 _IDENTITY_TEXT_FIELDS = ("firstName", "secondName", "firstLastName", "secondLastName")
@@ -1121,6 +1191,27 @@ def create_or_update_patient(
         if "muac" not in patient_in.patientInfo.model_fields_set:
             new_info["muac"] = old_info.get("muac")
 
+        # RULE 1c: A COPY BASED ON AN OLDER VERSION DOES NOT UNDO NEWER PATIENT DATA
+        # The merge takes patientInfo from the payload. A part of it the server
+        # changed after the copy's base (another device measured the child
+        # since) keeps the server's value. Whether or not the lists above are
+        # treated as stale: an old copy that agrees on them still carries the
+        # old weight.
+        if patient_in.baseVersion is not None and patient_in.baseVersion < current_version:
+            kept_groups = _keep_newer_patient_info(
+                old_info,
+                new_info,
+                existing_patient.patient_info_versions or {},
+                patient_in.baseVersion,
+            )
+            if kept_groups:
+                logger.warning(
+                    "Older patientInfo not applied patient=%s groups=%s",
+                    safe_patient_ref(existing_patient.id),
+                    ",".join(kept_groups),
+                )
+                conflicts.extend(f"patient_info_kept:{group}" for group in kept_groups)
+
         keep_guardians = stale or resolved_by_tag
 
         # RULE 2: MERGE CLINICAL LISTS BY UUID
@@ -1140,6 +1231,12 @@ def create_or_update_patient(
         for column, value in mirror_columns(merged_record).items():
             setattr(existing_patient, column, value)
         existing_patient.record_version = current_version + 1
+        existing_patient.patient_info_versions = _patient_info_versions(
+            old_info,
+            merged_record.get("patientInfo") or {},
+            existing_patient.patient_info_versions,
+            current_version + 1,
+        )
         # background_data_hash is NOT updated here: it records what the FHIR
         # Store last ACCEPTED (see record_fhir_delivery). Updating it on save
         # meant a failed RDA-Paciente upload was never retried.

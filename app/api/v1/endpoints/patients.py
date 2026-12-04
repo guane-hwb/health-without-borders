@@ -626,6 +626,14 @@ async def sync_patient(
     not an edit. A certified `bloodType` must be one of O+, O-, A+, A-, B+, B-,
     AB+, AB- (`422` otherwise); without a blood type the flag is false.
 
+    **A copy based on an older `baseVersion`:** a part of `patientInfo` the
+    server changed after that version (another device measured the child
+    since) keeps the server's value, and `conflicts` gets
+    `patient_info_kept:<group>` (`weight`, `height`, `muac`, `bloodType`,
+    `address`, `nationality`, `ethnicity`, `disabilityCategory`,
+    `genderIdentity`). A part the server did not change since is the copy's to
+    change. Each group remembers the `record_version` at which it last changed.
+
     **No `baseVersion`:** for an existing record the server cannot tell an old
     copy from a fresh one. If the payload would remove allergies or background
     items (chronic conditions, family history, medications, notes), the stored

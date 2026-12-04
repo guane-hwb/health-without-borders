@@ -203,6 +203,15 @@ class Patient(Base):
         ),
     )
     
+    patient_info_versions: Mapped[dict[str, int] | None] = mapped_column(
+        JSON, nullable=True,
+        comment=(
+            "record_version at which each group of patientInfo (weight, muac, "
+            "address…) last changed; a copy based on an older version does not "
+            "take it back"
+        ),
+    )
+
     # Audit Metadata
     created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
