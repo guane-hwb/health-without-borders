@@ -74,3 +74,6 @@ nav:
     - Platform Independence: compliance/platform-independence.md
     - Software Bill of Materials: compliance/sbom.md
     - Extracting Non-PII Data: compliance/non-pii-data-extraction.md
+    - Technical Privacy Facts: compliance/privacy-facts.md
+    - Content and Harassment Policy (draft): compliance/content-and-harassment-policy.md
+    - SDG Targets (draft): compliance/sdg-targets.md
