@@ -20,6 +20,7 @@ Coverage targets (Codecov patch report):
 All tests are pure-Python — no DB, no HTTP client.
 """
 
+import json
 from datetime import date, datetime
 from unittest.mock import patch
 
@@ -446,11 +447,12 @@ class TestBuildPatientResource:
         gg_ext = r["_gender"]["extension"][0]
         assert gg_ext["valueCoding"]["code"] == "01"  # Hombre
 
-    def test_guardian_contact_included(self):
+    def test_guardian_is_not_in_the_rda(self):
+        """PatientRDA allows no Patient.contact: the guardian stays in the database."""
         patient = _make_patient(with_guardian=True)
         r = _build_patient_resource(patient)
-        assert "contact" in r
-        assert r["contact"][0]["name"]["text"] == "María Pérez"
+        assert "contact" not in r
+        assert "María Pérez" not in json.dumps(r)
 
     def test_no_street_omits_line(self):
         patient = _make_patient()

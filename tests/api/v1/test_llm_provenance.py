@@ -25,7 +25,6 @@ from app.schemas.patient import (
     ChronicConditionItem,
     CodeSource,
     DiagnosisItem,
-    DiagnosisType,
     FamilyHistoryItem,
     FamilyRelationship,
 )
@@ -238,33 +237,20 @@ def test_nurse_can_resend_known_visits_with_a_new_vaccine(client, db_session, ll
 # ---------------------------------------------------------------------------
 
 
-def _verification(resource):
-    return resource["verificationStatus"]["coding"][0]["code"]
-
-
 @pytest.mark.parametrize(
-    ("source", "diagnosis_type", "expected"),
-    [
-        (CodeSource.AI_SUGGESTED, DiagnosisType.CONFIRMADO_NUEVO, "provisional"),
-        (CodeSource.AI_FALLBACK, DiagnosisType.CONFIRMADO_NUEVO, "provisional"),
-        (None, DiagnosisType.CONFIRMADO_NUEVO, "provisional"),
-        (CodeSource.CLINICIAN, DiagnosisType.IMPRESION_DIAGNOSTICA, "provisional"),
-        (CodeSource.CLINICIAN, DiagnosisType.CONFIRMADO_NUEVO, "confirmed"),
-        (CodeSource.CLINICIAN, DiagnosisType.CONFIRMADO_REPETIDO, "confirmed"),
-    ],
+    "source",
+    [CodeSource.AI_SUGGESTED, CodeSource.AI_FALLBACK, None, CodeSource.CLINICIAN],
 )
-def test_only_clinician_confirmed_diagnoses_are_confirmed(source, diagnosis_type, expected):
+def test_every_diagnosis_is_confirmed_as_the_guide_fixes(source):
+    """ConditionRDA fixes ``confirmed``; the AI provenance stays in the database."""
     diagnosis = DiagnosisItem(icd10Code="J069", description="IRA", source=source)
 
-    resource = _build_condition(diagnosis, "Patient-1", "Condition-1", diagnosis_type)
+    resource = _build_condition(diagnosis, "Patient-1", "Condition-1")
 
-    assert _verification(resource) == expected
-
-
-def test_default_diagnosis_type_is_an_impression():
-    diagnosis = DiagnosisItem(icd10Code="J069", description="IRA", source=CodeSource.CLINICIAN)
-
-    assert _verification(_build_condition(diagnosis, "Patient-1", "Condition-1")) == "provisional"
+    assert resource["verificationStatus"]["coding"] == [{
+        "system": "http://terminology.hl7.org/CodeSystem/condition-ver-status",
+        "code": "confirmed", "display": "Confirmed",
+    }]
 
 
 def test_chronic_condition_keeps_original_text_next_to_the_code():
