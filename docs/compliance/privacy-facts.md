@@ -105,11 +105,11 @@ Summarized from [Security Protocols](../infrastructure/security.md) and
 - Access to patient records logged, including break-glass emergency access.
 - Logs without health data; Data Access audit logs on the FHIR store.
 - Dedicated least-privilege service accounts; image vulnerability scanning.
+- GitHub private vulnerability reporting in both repositories.
 - Security review (2026-10-15) and backend audits (2026-11-04, 2026-11-30).
 
 Pending before real patients: a new KEK and key ring with custody and a restore test, a
-Redis-backed rate limiter, alerting on errors, and GitHub private vulnerability reporting (needs a
-repository administrator).
+Redis-backed rate limiter, and alerting on errors.
 
 ## Questions for legal review
 

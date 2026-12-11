@@ -75,5 +75,5 @@ nav:
     - Software Bill of Materials: compliance/sbom.md
     - Extracting Non-PII Data: compliance/non-pii-data-extraction.md
     - Technical Privacy Facts: compliance/privacy-facts.md
-    - Content and Harassment Policy (draft): compliance/content-and-harassment-policy.md
-    - SDG Targets (draft): compliance/sdg-targets.md
+    - Content and Harassment Policy: compliance/content-and-harassment-policy.md
+    - SDG Targets: compliance/sdg-targets.md
