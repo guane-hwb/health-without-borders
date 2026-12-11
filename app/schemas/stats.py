@@ -4,6 +4,12 @@ Aggregated statistics schemas.
 These models describe the read-only response of ``GET /api/v1/stats/overview``.
 Every value is an aggregate: no patient-level identifier ever leaves this API.
 
+Small counts are suppressed: a count from 1 to ``small_cell_threshold`` - 1
+comes back as ``null``, so a tiny group (one child of a nationality, one
+allergy in a one-day window) cannot point to a person. Zero is shown, and so
+is every count at or above the threshold. A percentage or a change computed
+from a suppressed count is ``null`` too.
+
 Naming follows the snake_case convention already used by the Organization and
 User responses so the frontend can rely on a single casing rule.
 """
@@ -69,23 +75,35 @@ class StatsTotals(BaseModel):
     which is the opposite of what a brigade report is for.
     """
 
-    patients: int = Field(..., description="Patients registered within the window")
-    patients_with_birth_date: int = Field(
-        ..., description="Subset of `patients` with a known birth date"
+    patients: Optional[int] = Field(
+        ..., description="Patients registered within the window; null = suppressed"
     )
-    minors: int = Field(..., description="Patients under 18 years old today")
-    minors_pct: float = Field(
+    patients_with_birth_date: Optional[int] = Field(
+        ..., description="Subset of `patients` with a known birth date; null = suppressed"
+    )
+    minors: Optional[int] = Field(
+        ..., description="Patients under 18 years old today; null = suppressed"
+    )
+    minors_pct: Optional[float] = Field(
         ...,
         description=(
             "minors / patients_with_birth_date * 100. The denominator excludes "
-            "patients with an unknown birth date so the ratio stays honest."
+            "patients with an unknown birth date so the ratio stays honest. "
+            "Null when either count is suppressed."
         ),
     )
-    vaccine_doses: int = Field(
-        ..., description="Doses with status 'completed' administered in the window"
+    vaccine_doses: Optional[int] = Field(
+        ...,
+        description=(
+            "Doses with status 'completed' administered in the window; null = suppressed"
+        ),
     )
-    allergies: int = Field(..., description="Allergy entries recorded for the cohort")
-    encounters: int = Field(..., description="Clinical encounters started in the window")
+    allergies: Optional[int] = Field(
+        ..., description="Allergy entries recorded for the cohort; null = suppressed"
+    )
+    encounters: Optional[int] = Field(
+        ..., description="Clinical encounters started in the window; null = suppressed"
+    )
 
 
 # ============================================================================
@@ -98,13 +116,16 @@ class TrendMetric(BaseModel):
     One metric compared against the immediately preceding period.
 
     ``delta_pct`` is ``None`` when ``previous`` is zero: growth from nothing is
-    not a percentage, and rendering "+inf%" or "+100%" would both be lies.
+    not a percentage, and rendering "+inf%" or "+100%" would both be lies. It
+    is also ``None`` when either count is suppressed, since it would give the
+    hidden count back.
     """
 
-    current: int
-    previous: int
+    current: Optional[int] = Field(..., description="null = suppressed")
+    previous: Optional[int] = Field(..., description="null = suppressed")
     delta_pct: Optional[float] = Field(
-        None, description="Percentage change; null when `previous` is 0"
+        None,
+        description="Percentage change; null when `previous` is 0 or a count is suppressed",
     )
 
 
@@ -197,14 +218,37 @@ class StatsOverviewResponse(BaseModel):
     totals: StatsTotals
     trend: StatsTrend
 
+    small_cell_threshold: int = Field(
+        ...,
+        description=(
+            "Counts from 1 to this value minus 1 are suppressed: null in the "
+            "figures, folded into `*_others` in the lists"
+        ),
+    )
+
     vaccines: List[VaccineStat] = Field(default_factory=list)
+    vaccines_others: Optional[int] = Field(
+        0,
+        description=(
+            "Sum of the vaccine codes left out of the list because their count is "
+            "small; null = suppressed"
+        ),
+    )
 
     allergies: List[AllergyStat] = Field(default_factory=list)
-    allergies_others: int = Field(
-        0, description="Sum of the counts of allergens truncated from the list"
+    allergies_others: Optional[int] = Field(
+        0,
+        description=(
+            "Sum of the allergens left out of the list, because their count is small "
+            "or the list is full; null = suppressed"
+        ),
     )
 
     nationalities: List[NationalityStat] = Field(default_factory=list)
-    nationalities_others: int = Field(
-        0, description="Sum of the counts of nationalities truncated from the list"
+    nationalities_others: Optional[int] = Field(
+        0,
+        description=(
+            "Sum of the nationalities left out of the list, because their count is "
+            "small or the list is full; null = suppressed"
+        ),
     )

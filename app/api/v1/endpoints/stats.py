@@ -2,14 +2,14 @@ import logging
 from datetime import date
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.db.models import Organization, User, UserRole
 from app.db.session import get_db
 from app.schemas.stats import StatsOverviewResponse
-from app.services.stats_service import build_overview
+from app.services.stats_service import build_overview, overview_to_csv
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -19,22 +19,23 @@ _MIN_REPORT_DATE = date(1900, 1, 1)
 _MAX_REPORT_DATE = date(2100, 12, 31)
 
 
+_ORGANIZATION_ID_QUERY = Query(
+    None,
+    description=(
+        "Restrict the figures to one organization. Superadmins may omit it "
+        "to aggregate across all of them. Ignored for org admins, who are "
+        "always scoped to their own organization."
+    ),
+)
+_DATE_FROM_QUERY = Query(None, description="Inclusive lower bound of the reporting window")
+_DATE_TO_QUERY = Query(None, description="Inclusive upper bound of the reporting window")
+
+
 @router.get("/overview", response_model=StatsOverviewResponse)
 def get_stats_overview(
-    organization_id: Optional[str] = Query(
-        None,
-        description=(
-            "Restrict the figures to one organization. Superadmins may omit it "
-            "to aggregate across all of them. Ignored for org admins, who are "
-            "always scoped to their own organization."
-        ),
-    ),
-    date_from: Optional[date] = Query(
-        None, description="Inclusive lower bound of the reporting window"
-    ),
-    date_to: Optional[date] = Query(
-        None, description="Inclusive upper bound of the reporting window"
-    ),
+    organization_id: Optional[str] = _ORGANIZATION_ID_QUERY,
+    date_from: Optional[date] = _DATE_FROM_QUERY,
+    date_to: Optional[date] = _DATE_TO_QUERY,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -60,12 +61,12 @@ def get_stats_overview(
     the requested window against the window of equal length immediately before
     it. `delta_pct` is `null` when the previous period is empty.
 
-    **Privacy.** The response carries no patient identifiers. It is nonetheless
-    an aggregate over a possibly tiny population: in an organization with very
-    few patients, an allergen or nationality breakdown approaches identifying a
-    specific individual. No small-cell suppression is applied, because both
-    roles that can reach this endpoint already administer the tenant whose data
-    they are reading. Revisit this if the endpoint is ever exposed more widely.
+    **Privacy.** The response carries no patient identifiers. In a small
+    organization or a short window, a small count can still point to a child,
+    so counts from 1 to `small_cell_threshold` - 1 (5) are suppressed: they
+    come back as `null`, and list entries below the threshold are summed into
+    `*_others`. Zero and counts at or above the threshold are shown. A
+    percentage or change computed from a suppressed count is `null` too.
 
     **Responses:**
     - `200`: Aggregated statistics.
@@ -74,6 +75,55 @@ def get_stats_overview(
     - `404`: Requested organization does not exist.
     - `422`: A date falls outside 1900-01-01 … 2100-12-31.
     """
+    return _overview(db, current_user, organization_id, date_from, date_to)
+
+
+@router.get(
+    "/overview.csv",
+    response_class=Response,
+    responses={200: {"content": {"text/csv": {}}, "description": "The overview as CSV."}},
+)
+def get_stats_overview_csv(
+    organization_id: Optional[str] = _ORGANIZATION_ID_QUERY,
+    date_from: Optional[date] = _DATE_FROM_QUERY,
+    date_to: Optional[date] = _DATE_TO_QUERY,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    The same figures as `/overview`, with the same roles, filters, errors and
+    suppression, as a CSV file to open in a spreadsheet.
+
+    One value per row, with the columns `section, key, name, value`:
+
+    - `meta`: organization, window, generation time, threshold, trend period.
+    - `totals`, and `trend_patients` / `trend_vaccine_doses` / `trend_encounters`
+      with `current`, `previous` and `delta_pct`.
+    - `vaccines` (key = code, name = vaccine), `allergies` (key = category,
+      name = allergen) and `nationalities` (key = code), each ending with an
+      `others` row.
+
+    A suppressed count is written `<5`; a percentage or change with no value is
+    empty. UTF-8 with a byte order mark, comma-separated. Text that would start
+    a spreadsheet formula (`=`, `+`, `-`, `@`) is prefixed with `'`.
+    """
+    overview = _overview(db, current_user, organization_id, date_from, date_to)
+    window = f"{date_from or 'inicio'}_{date_to or overview.generated_at.date()}"
+    return Response(
+        content=overview_to_csv(overview),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="hwb-estadisticas_{window}.csv"'},
+    )
+
+
+def _overview(
+    db: Session,
+    current_user: User,
+    organization_id: Optional[str],
+    date_from: Optional[date],
+    date_to: Optional[date],
+) -> StatsOverviewResponse:
+    """Role, date and organization checks shared by the JSON and the CSV."""
     if current_user.role not in {UserRole.superadmin, UserRole.org_admin}:
         logger.warning(
             "Unauthorized stats access attempt by actor_id=%s", current_user.id
