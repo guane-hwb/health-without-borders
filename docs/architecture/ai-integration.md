@@ -78,7 +78,7 @@ Fallback on error: `R69`, with the clinician's text untouched.
 
 ### 4.4. Provenance of AI output
 
-Every diagnosis the LLM produces is stored with `source` (`ai_suggested`, or `ai_fallback` when the call failed, the code was not in the catalog or there was no call), `model` and `generatedAt`; a diagnosis the client sends for a new visit is marked `clinician`. In the RDA, a `Condition` is `confirmed` only for a clinician diagnosis of type 02/03 (confirmed); AI suggestions, fallbacks, legacy diagnoses with no source and diagnostic impressions (01) are sent as `provisional`. Only visits new to the server are sent to the LLM.
+Every diagnosis the LLM produces is stored with `source` (`ai_suggested`, or `ai_fallback` when the call failed, the code was not in the catalog or there was no call), `model` and `generatedAt`; a diagnosis the client sends for a new visit is marked `clinician`. In the RDA, every visit `Condition` is `confirmed`, because the guide's `ConditionRDA` profile fixes that value; the certainty the professional chose goes in the RIPS diagnosis type (01 impression, 02/03 confirmed), and the AI provenance stays in the database, not in the RDA (product decision 2026-12-11, [FHIR RDA § 5.1](fhir-rda.md#51-profile-validation-in-ci)). Only visits new to the server are sent to the LLM.
 
 ## 5. Terminology Validation
 

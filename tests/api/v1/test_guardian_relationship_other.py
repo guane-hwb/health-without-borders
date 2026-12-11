@@ -131,23 +131,12 @@ def test_relationship_other_is_kept_only_for_other(relationship, other, kept):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(("relationship", "other", "text"), [
-    ("01", None, "Padres"),
-    ("02", None, "Hermanos"),
-    ("03", None, "Tíos"),
-    ("04", None, "Abuelos"),
-    ("05", "Vecino", "Vecino"),
-    ("05", None, "Otro"),
-    ("Madre", None, "Madre"),  # free text goes as is
-])
-def test_the_rda_contact_names_the_relationship(relationship, other, text):
-    payload = _payload(guardian2={"relationship": relationship, "relationshipOther": other})
+def test_no_guardian_reaches_the_rda():
+    """PatientRDA allows no Patient.contact (product decision 2026-12-11)."""
+    payload = _payload(guardian2={"relationship": "05", "relationshipOther": "Vecino"})
     patient = PatientFullRecord.model_validate(payload)
 
-    contacts = _build_patient_resource(patient)["contact"]
-
-    assert contacts[1]["relationship"] == [{"text": text}]
-    assert contacts[1]["name"]["text"] == "Jaime Díaz"
+    assert "contact" not in _build_patient_resource(patient)
 
 
 def test_an_unused_field_does_not_resend_the_rda_paciente():
@@ -162,7 +151,9 @@ def test_an_unused_field_does_not_resend_the_rda_paciente():
 
 
 def test_a_written_relationship_resends_the_rda_paciente():
-    """The text goes to Patient.contact, so changing it must reach the RDA."""
+    """The guardians stay in background_data_hash, although the RDA no longer
+    carries them: dropping them would change every stored hash and resend an
+    RDA-Paciente for every patient."""
     base = PatientFullRecord.model_validate(
         _payload({"relationship": "05", "relationshipOther": "Vecino"})
     ).model_dump(mode="json")

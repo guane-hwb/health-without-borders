@@ -28,16 +28,14 @@ import logging
 import re
 import uuid
 from datetime import date, datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from app.core.phi_sanitizer import safe_patient_ref
 from app.core.timezone import reporting_timezone
 from app.schemas.patient import (
-    GUARDIAN_RELATIONSHIP_OTHER,
     AllergyCategory,
     BiologicalSex,
     ChronicConditionItem,
-    CodeSource,
     ColombianGenderGroup,
     DiagnosisType,
     FamilyRelationship,
@@ -212,18 +210,6 @@ _RELATIONSHIP_DISPLAYS = {"01": "Padres", "02": "Hermanos", "03": "Tíos", "04":
 
 def _family_rel_display(rel: FamilyRelationship) -> str:
     return _RELATIONSHIP_DISPLAYS.get(rel.value, "Otro")
-
-
-def _guardian_relationship_text(guardian) -> str:
-    """
-    Patient.contact.relationship.text for a guardian. The codes are the app's
-    (the family-history ones plus 05 "Otro"); the RDA used to get the bare
-    code. Records from before the codes hold free text, which goes as is.
-    """
-    code = (guardian.relationship or "").strip()
-    if code == GUARDIAN_RELATIONSHIP_OTHER:
-        return guardian.relationshipOther or "Otro"
-    return _RELATIONSHIP_DISPLAYS.get(code, code)
 
 
 def _diag_type_display(dt: DiagnosisType) -> str:
@@ -600,24 +586,9 @@ def _build_patient_resource(patient: PatientFullRecord) -> Dict[str, Any]:
             "valueCoding": {"system": SYSTEM_GENDER_IDENTITY, "code": pi.genderIdentity.value},
         })
 
-    # --- Guardian contacts ---
-    contacts = []
-    gi = patient.guardianInfo
-    if gi and gi.name:
-        contacts.append({
-            "relationship": [{"text": _guardian_relationship_text(gi)}],
-            "name": {"text": gi.name},
-            "telecom": [{"system": "phone", "value": gi.phone}] if gi.phone else [],
-        })
-    gi2 = patient.guardian2Info
-    if gi2 and gi2.name:
-        contacts.append({
-            "relationship": [{"text": _guardian_relationship_text(gi2)}],
-            "name": {"text": gi2.name},
-            "telecom": [{"system": "phone", "value": gi2.phone}] if gi2.phone else [],
-        })
-    if contacts:
-        resource["contact"] = contacts
+    # No Patient.contact: PatientRDA (guide 1.0.3) allows none, so the
+    # guardians stay in the database and on the devices, not in the RDA
+    # (product decision 2026-12-11).
 
     return resource
 
@@ -827,20 +798,6 @@ def _build_encounter(
 # RESOURCE BUILDERS — Clinical resources
 # ============================================================================
 
-def _diagnosis_verification(diag, diagnosis_type: DiagnosisType) -> Tuple[str, str]:
-    """
-    ``confirmed`` only for a diagnosis a clinician recorded as confirmed
-    (type 02/03). An AI suggestion or fallback — or a legacy diagnosis with no
-    recorded source, which in practice came from the LLM — and any diagnostic
-    impression (type 01) are ``provisional``.
-    """
-    if diag.source == CodeSource.CLINICIAN and diagnosis_type in (
-        DiagnosisType.CONFIRMADO_NUEVO, DiagnosisType.CONFIRMADO_REPETIDO,
-    ):
-        return "confirmed", "Confirmed"
-    return "provisional", "Provisional"
-
-
 def _icd_coding(icd10: str, icd11: Optional[str], fallback_display: Optional[str]) -> List[Dict[str, Any]]:
     """
     CIE-10 (and CIE-11) codings of a condition.
@@ -898,11 +855,16 @@ def _encounter_diagnosis(index: int, condition_id: str,
     }
 
 
-def _build_condition(diag, patient_id: str, cond_id: str,
-                     diagnosis_type: DiagnosisType = DiagnosisType.IMPRESION_DIAGNOSTICA,
-                     ) -> Dict[str, Any]:
+def _build_condition(diag, patient_id: str, cond_id: str) -> Dict[str, Any]:
+    """
+    A visit's diagnosis. ConditionRDA (guide 1.0.3) fixes verificationStatus
+    to ``confirmed``, so every diagnosis goes as such, whoever coded it. The
+    certainty the professional chose travels as the RIPS diagnosis type
+    (01 impression, 02/03 confirmed) on Encounter.diagnosis; whether the code
+    came from the AI stays in the database (``source``, ``model``), not in the
+    RDA (product decision 2026-12-11).
+    """
     coding = _icd_coding(diag.icd10Code, diag.icd11Code, diag.description)
-    status_code, status_display = _diagnosis_verification(diag, diagnosis_type)
     return {
         "resourceType": "Condition",
         "id": cond_id,
@@ -910,7 +872,7 @@ def _build_condition(diag, patient_id: str, cond_id: str,
         "clinicalStatus": {"coding": [{"code": "active", "system": SYSTEM_CONDITION_CLINICAL,
                                         "display": "Active"}]},
         "verificationStatus": {"coding": [{"system": SYSTEM_CONDITION_VER_STATUS,
-                                            "code": status_code, "display": status_display}]},
+                                            "code": "confirmed", "display": "Confirmed"}]},
         "category": [{"coding": [{"system": SYSTEM_CONDITION_CATEGORY,
                                    "code": "encounter-diagnosis",
                                    "display": "Encounter Diagnosis"}]}],
@@ -1368,7 +1330,7 @@ def build_rda_consulta(patient: PatientFullRecord,
     for i, diag in enumerate(visit.diagnosis):
         cid = f"Condition-{idx['cond']}" 
         idx["cond"] += 1
-        entries.append({"resource": _build_condition(diag, pat_id, cid, visit.diagnosisType)})
+        entries.append({"resource": _build_condition(diag, pat_id, cid)})
         diag_refs.append({"reference": _ref(cid)})
         if i < MAX_ENCOUNTER_DIAGNOSES:
             encounter_diagnoses.append(_encounter_diagnosis(i, cid, visit.diagnosisType))
