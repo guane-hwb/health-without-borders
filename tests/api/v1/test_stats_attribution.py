@@ -16,6 +16,9 @@ from app.main import app
 from app.services.stats_service import _vaccine_code_key, build_overview
 from tests.api.v1.test_patients import MOCK_PATIENT_PAYLOAD, VISIT_1
 
+# These tests count one or two patients; suppression has its own tests.
+pytestmark = pytest.mark.usefixtures("count_every_cell")
+
 NOW = datetime(2026, 9, 25, 17, 0, tzinfo=timezone.utc)
 
 

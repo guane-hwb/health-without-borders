@@ -46,6 +46,7 @@ def _patient(db_session):
     return db_session.query(Patient).one()
 
 
+@pytest.mark.usefixtures("count_every_cell")
 def test_relational_columns_follow_the_merged_record(client, db_session):
     """poc08: a corrected nationality and a removed guardian lived on in the columns."""
     _sync(client, _payload(guardian2Info=GUARDIAN2))

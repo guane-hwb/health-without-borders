@@ -4,8 +4,13 @@
 from copy import deepcopy
 from datetime import datetime, time, timedelta
 
+import pytest
+
 from app.core.timezone import reporting_timezone
 from tests.api.v1.test_patients import MOCK_PATIENT_PAYLOAD, VISIT_1
+
+# These tests count one or two patients; suppression has its own tests.
+pytestmark = pytest.mark.usefixtures("count_every_cell")
 
 
 def test_statistics_credit_the_organization_that_did_the_work(api, staff):

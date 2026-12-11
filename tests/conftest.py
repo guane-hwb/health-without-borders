@@ -104,6 +104,18 @@ def reset_dependency_overrides() -> Generator[None, None, None]:
     yield
     app.dependency_overrides.clear()
 
+@pytest.fixture
+def count_every_cell(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Turn the statistics' small-cell suppression off, for tests that count one
+    or two synthetic patients. The suppression itself is tested in
+    tests/api/v1/test_stats_small_cells.py.
+    """
+    from app.services import stats_service
+
+    monkeypatch.setattr(stats_service, "SMALL_CELL_THRESHOLD", 1)
+
+
 @pytest.fixture(scope="function")
 def db_session() -> Generator[Session, None, None]:
     """

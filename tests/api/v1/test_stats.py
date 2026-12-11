@@ -22,6 +22,9 @@ from app.db.models import Organization, Patient, User, UserRole
 from app.main import app
 from app.services.stats_service import build_overview
 
+# These tests count one or two patients; suppression has its own tests.
+pytestmark = pytest.mark.usefixtures("count_every_cell")
+
 # ============================================================================
 # Seed helpers
 # ============================================================================
