@@ -5,13 +5,13 @@ records written by authenticated health workers, and its community spaces are th
 repositories. This policy says what content is not allowed in each, how to report it, who reviews
 it, in what time, and how it is removed.
 
-- **Approved:** 2026-12-11, by guane emerging technologies, which builds and maintains HWB.
+- **Approved:** 2026-12-11, by GUANE ENTERPRISES S.A.S. (guane), which builds and maintains HWB.
 - **Not a legal opinion:** what counts as illegal content, and whom it must be reported to, are
   decided by guane's lawyer case by case (see [Illegal content](#illegal-content)).
 
 ## Who is who
 
-- **guane emerging technologies** builds and maintains HWB. It does not provide health care and
+- **GUANE ENTERPRISES S.A.S.** (guane) builds and maintains HWB. It does not provide health care and
   does not see patients.
 - **The organization** is the health organization that uses HWB: its health workers register and
   treat the patients, and its administrators manage their accounts.
