@@ -95,14 +95,16 @@ FHIR R4 only allows `[A-Za-z0-9\-\.]{1,64}` in an id, and the FHIR Store rejects
 
 ### Terminology Catalog Files
 
-ICD-10 and ICD-11 codes are validated against the catalogs published by the Ministry of Health in the Vulcano IHCE Implementation Guide. These are stored as compact JSON lookup files:
+ICD-10 and ICD-11 codes are validated against the complete WHO catalogs, downloaded from the WHO ICD API and stored as compact `{code: display}` JSON files. The display a coding carries in the RDA is the catalog's name for the code.
 
-| File | Source | Codes |
+| File | Source | Entries |
 |---|---|---|
-| `app/data/icd10_codes.json` | `CodeSystem-ICD10CO` from Vulcano | ~12,000 |
-| `app/data/icd11_codes.json` | `CodeSystem-ICD11CO` from Vulcano | ~1,000 |
+| `app/data/icd10_codes.json` | WHO ICD-10, 2019 edition. Names in English, or in Spanish where the Vulcano `CodeSystem-ICD10CO` fragment gives one | 12,597 |
+| `app/data/icd11_codes.json` | WHO ICD-11 MMS, release 2024-01, in Spanish | 34,691 |
 
-To update: `python scripts/sync_terminology.py` (see [AI & NLP Integration](../architecture/ai-integration.md#5-terminology-validation)).
+Both files include chapters and blocks, which are never accepted as a diagnosis code. The terms for redistributing them are pending legal review (see `THIRD_PARTY_NOTICES.md`).
+
+To update: `python scripts/sync_terminology.py`, which needs WHO ICD API credentials (see [AI & NLP Integration](../architecture/ai-integration.md#5-terminology-validation)).
 
 ---
 
@@ -143,7 +145,7 @@ Three LLM tasks run during `/sync` before FHIR bundle generation:
 
 **Chronic condition coding** (`code_chronic_condition`): Maps `chronicDescription` free text (e.g., "Hipertensión") to ICD-10/11 codes. Only runs for items that don't already have codes.
 
-All three tasks use Gemini via Vertex AI with `temperature=0.0` for deterministic output and structured JSON response schemas. Every code returned by the LLM is validated against the Vulcano ICD-10/11 catalogs before being accepted into the bundle. Invalid codes are replaced with `R69` (honest fallback). See [AI & NLP Integration](../architecture/ai-integration.md) for full details.
+All three tasks use Gemini via Vertex AI with `temperature=0.0` for deterministic output and structured JSON response schemas. Every code returned by the LLM is validated against the WHO ICD-10/11 catalogs before being accepted into the bundle. Invalid codes are replaced with `R69` (honest fallback). See [AI & NLP Integration](../architecture/ai-integration.md) for full details.
 
 ---
 
