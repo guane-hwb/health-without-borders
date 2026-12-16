@@ -38,7 +38,11 @@ from app.schemas.patient import (
     ChronicConditionItem,
     ColombianGenderGroup,
     DiagnosisType,
+    DisabilityCategory,
+    DischargeDisposition,
+    Ethnicity,
     FamilyRelationship,
+    GenderIdentity,
     IncapacityInfo,
     MedicalHistoryItem,
     MedicationRequestItem,
@@ -111,6 +115,8 @@ SYSTEM_CONDITION_CATEGORY = "http://terminology.hl7.org/CodeSystem/condition-cat
 NAMING_SYSTEM_RNEC = f"{FHIR_RDA_BASE}/NamingSystem/RNEC"
 NAMING_SYSTEM_REPS = f"{FHIR_RDA_BASE}/NamingSystem/REPS"
 NAMING_SYSTEM_ENCOUNTERS = f"{FHIR_RDA_BASE}/NamingSystem/Encounters"
+# Fixed by BundleAmbulatoryRDA and BundlePatientStatementRDA (guide 1.0.3).
+NAMING_SYSTEM_RDA = f"{FHIR_RDA_BASE}/NamingSystem/identifier-RDA"
 
 # Extension URLs
 EXT_BASE = f"{FHIR_RDA_BASE}/StructureDefinition"
@@ -227,6 +233,47 @@ def _risk_factor_display(rf_type: RiskFactorType) -> str:
 
 def _zone_display(code: str) -> str:
     return {"01": "Urbana", "02": "Rural"}.get(code, "Urbana")
+
+
+# Displays of the guide's code systems; each extension requires one.
+_ETHNICITY_DISPLAYS = {
+    Ethnicity.INDIGENA: "Indigena",
+    Ethnicity.ROM: "ROM (Gitano)",
+    Ethnicity.RAIZAL: "Raizal (Archipielago San Andrés y Providencia)",
+    Ethnicity.PALENQUERO: "Palenquero de San Basilio",
+    Ethnicity.NEGRO_AFROCOLOMBIANO: "Negro(a) o mulato(a) o afrocolombiano(a) o afrodescendiente",
+    Ethnicity.OTRAS_ETNIAS: "Otras etnias",
+    Ethnicity.NINGUNA: "Ninguna de las anteriores",
+}
+
+_DISABILITY_DISPLAYS = {
+    DisabilityCategory.FISICA: "Discapacidad física",
+    DisabilityCategory.VISUAL: "Discapacidad visual",
+    DisabilityCategory.AUDITIVA: "Discapacidad auditiva",
+    DisabilityCategory.INTELECTUAL: "Discapacidad intelectual",
+    DisabilityCategory.SICOSOCIAL: "Discapacidad sicosocial",
+    DisabilityCategory.SORDOCEGUERA: "Sordoceguera",
+    DisabilityCategory.MULTIPLE: "Discapacidad múltiple",
+    DisabilityCategory.SIN_DISCAPACIDAD: "Sin discapacidad",
+}
+
+_GENDER_IDENTITY_DISPLAYS = {
+    GenderIdentity.MASCULINO: "Masculino",
+    GenderIdentity.FEMENINO: "Femenino",
+    GenderIdentity.TRANSGENERO: "Transgénero",
+    GenderIdentity.NEUTRO: "Neutro",
+    GenderIdentity.NO_DECLARA: "No lo declara",
+}
+
+#: HWB's discharge codes are its own; the guide's CondicionyDestinoUsuarioEgreso
+#: uses the same numbers for other things. Sent as they were, "Alta médica"
+#: (04) reached the RDA as "REFERIDO A OTRA INSTITUCION".
+_DISCHARGE_TO_GUIDE = {
+    DischargeDisposition.ALTA_VOLUNTARIA: ("01", "PACIENTE CON DESTINO A SU DOMICILIO"),
+    DischargeDisposition.PACIENTE_MUERTO: ("02", "PACIENTE MUERTO"),
+    DischargeDisposition.REMITIDO: ("04", "REFERIDO A OTRA INSTITUCION"),
+    DischargeDisposition.ALTA_MEDICA: ("01", "PACIENTE CON DESTINO A SU DOMICILIO"),
+}
 
 
 def _doc_type_display(code: str) -> str:
@@ -398,7 +445,7 @@ def _build_section(title: str, code_system: str, code_code: str,
     else:
         section["emptyReason"] = {
             "coding": [{"system": "http://terminology.hl7.org/CodeSystem/list-empty-reason",
-                        "code": "nilknown"}]
+                        "code": "nilknown", "display": "Nil Known"}]
         }
         section["text"] = {
             "status": "empty",
@@ -413,7 +460,7 @@ def _build_bundle_shell(bundle_id: str, profile: str, timestamp: str,
         "resourceType": "Bundle",
         "id": bundle_id,
         "language": "es-CO",
-        "identifier": {"system": f"{FHIR_RDA_BASE}/bundle-identifier", "value": bundle_id},
+        "identifier": {"system": NAMING_SYSTEM_RDA, "value": bundle_id},
         "meta": {"profile": [profile]},
         "type": "document",
         "timestamp": timestamp,
@@ -517,6 +564,9 @@ def _build_patient_resource(patient: PatientFullRecord) -> Dict[str, Any]:
     }]
 
     # --- Address (_city, _country, extension for zone) ---
+    # Municipality, country and zone only: PatientRDA (guide 1.0.3) allows no
+    # street, department or postal code. They stay in the database; the DIVIPOLA
+    # code of the municipality already says the department.
     addr = pi.address
     fhir_addr: Dict[str, Any] = {
         "id": "HomeAddress-0",
@@ -524,10 +574,6 @@ def _build_patient_resource(patient: PatientFullRecord) -> Dict[str, Any]:
         "type": "physical",
         "city": addr.city,
     }
-    if addr.street:
-        fhir_addr["line"] = [addr.street]
-    if addr.state:
-        fhir_addr["state"] = addr.state
     if addr.cityCode:
         fhir_addr["_city"] = {
             "extension": [{
@@ -552,8 +598,6 @@ def _build_patient_resource(patient: PatientFullRecord) -> Dict[str, Any]:
                 "display": _zone_display(addr.zone.value),
             },
         }]
-    if addr.zipCode:
-        fhir_addr["postalCode"] = addr.zipCode
     resource["address"] = [fhir_addr]
 
     # --- _gender extension (ColombianGenderGroup) ---
@@ -573,17 +617,20 @@ def _build_patient_resource(patient: PatientFullRecord) -> Dict[str, Any]:
     if pi.ethnicity:
         resource["extension"].append({
             "url": EXT_ETHNICITY,
-            "valueCoding": {"system": SYSTEM_ETHNICITY, "code": pi.ethnicity.value},
+            "valueCoding": {"system": SYSTEM_ETHNICITY, "code": pi.ethnicity.value,
+                            "display": _ETHNICITY_DISPLAYS[pi.ethnicity]},
         })
     if pi.disabilityCategory:
         resource["extension"].append({
             "url": EXT_DISABILITY,
-            "valueCoding": {"system": SYSTEM_DISABILITY, "code": pi.disabilityCategory.value},
+            "valueCoding": {"system": SYSTEM_DISABILITY, "code": pi.disabilityCategory.value,
+                            "display": _DISABILITY_DISPLAYS[pi.disabilityCategory]},
         })
     if pi.genderIdentity:
         resource["extension"].append({
             "url": EXT_GENDER_IDENTITY,
-            "valueCoding": {"system": SYSTEM_GENDER_IDENTITY, "code": pi.genderIdentity.value},
+            "valueCoding": {"system": SYSTEM_GENDER_IDENTITY, "code": pi.genderIdentity.value,
+                            "display": _GENDER_IDENTITY_DISPLAYS[pi.genderIdentity]},
         })
 
     # No Patient.contact: PatientRDA (guide 1.0.3) allows none, so the
@@ -632,6 +679,8 @@ def _build_organization_ips(provider) -> Optional[Dict[str, Any]]:
                 "value": provider.repsCode,
             },
         ],
+        "active": True,
+        "name": provider.name,
     }
 
 
@@ -685,6 +734,7 @@ def _build_practitioner(pract, pract_id: str) -> Optional[Dict[str, Any]]:
             },
             "value": pract.documentNumber,
         }],
+        "active": True,
         "name": [name_entry],
     }
 
@@ -698,6 +748,7 @@ def _build_location(provider) -> Optional[Dict[str, Any]]:
         "id": _fhir_id("Location", "REPS", seat),
         "meta": {"profile": [PROFILE_LOCATION]},
         "identifier": [{"use": "official", "system": NAMING_SYSTEM_REPS, "value": seat}],
+        "status": "active",
         "name": provider.name,
         "managingOrganization": {"reference": _ref(_provider_id(provider))},
     }
@@ -769,11 +820,12 @@ def _build_encounter(
 
     enc_extensions: List[Dict[str, Any]] = []
     if visit.dischargeDisposition:
+        code, display = _DISCHARGE_TO_GUIDE[visit.dischargeDisposition]
         enc_extensions.append({
             "url": EXT_DISCHARGE,
             "extension": [{"url": "DispositionCode",
                            "valueCoding": {"system": SYSTEM_DISCHARGE,
-                                           "code": visit.dischargeDisposition.value}}],
+                                           "code": code, "display": display}}],
         })
     if visit.entryRoute:
         enc_extensions.append({
@@ -806,6 +858,9 @@ def _icd_coding(icd10: str, icd11: Optional[str], fallback_display: Optional[str
     code (backend audit 2026-11-04: the LLM described H669 as "Otitis media
     aguda"). The clinician's or the LLM's own wording goes in ``code.text``.
     The code is sent without separators, as the IHCE catalog writes it.
+
+    The CIE-11 coding is optional in the guide, but its display is not: a code
+    the catalog does not have is left out. It stays in the database.
     """
     code10 = normalize_icd10(icd10)
     coding: List[Dict[str, Any]] = [{
@@ -813,12 +868,9 @@ def _icd_coding(icd10: str, icd11: Optional[str], fallback_display: Optional[str
         "code": code10,
         "display": terminology.get_icd10_display(code10) or fallback_display or "",
     }]
-    if icd11:
-        coding11: Dict[str, Any] = {"system": SYSTEM_CIE11, "code": icd11}
-        display11 = terminology.get_icd11_display(icd11)
-        if display11:
-            coding11["display"] = display11
-        coding.append(coding11)
+    display11 = terminology.get_icd11_display(icd11) if icd11 else None
+    if display11:
+        coding.append({"system": SYSTEM_CIE11, "code": icd11, "display": display11})
     return coding
 
 
@@ -910,7 +962,13 @@ def _build_condition_statement(cond: ChronicConditionItem, patient_id: str,
 
 
 def _build_allergy_statement(allergy, patient_id: str, a_id: str) -> Dict[str, Any]:
-    resource: Dict[str, Any] = {
+    """
+    An allergy: its category and the name of the allergen. The guide's two
+    allergy profiles (1.0.3) allow no reaction and no note, and define
+    ``code.text`` as the allergen's name, so the reaction and the notes stay in
+    the database, the app and the devices.
+    """
+    return {
         "resourceType": "AllergyIntolerance",
         "id": a_id,
         "meta": {"profile": [PROFILE_ALLERGY_STMT]},
@@ -925,11 +983,6 @@ def _build_allergy_statement(allergy, patient_id: str, a_id: str) -> Dict[str, A
         },
         "patient": {"reference": _ref(patient_id)},
     }
-    if allergy.reaction:
-        resource["reaction"] = [{"manifestation": [{"text": allergy.reaction}]}]
-    if allergy.notes:
-        resource["note"] = [{"text": allergy.notes}]
-    return resource
 
 
 def _build_allergy_encounter(allergy, patient_id: str, encounter_id: str,
@@ -1210,8 +1263,8 @@ def build_rda_paciente(patient: PatientFullRecord, background_hash: str = "") ->
             "section": sections,
         }
     }
+    # No attester: the guide allows only the patient as one, and it is optional.
     if org_id:
-        composition["resource"]["attester"] = [{"mode": "legal", "party": {"reference": _ref(org_id)}}]
         composition["resource"]["custodian"] = {"reference": _ref(org_id)}
 
     # event with modality + service group + period (from first visit)
@@ -1398,7 +1451,6 @@ def build_rda_consulta(patient: PatientFullRecord,
     # --- Composition ---
     author_ref = _ref(org_id) if org_id else (_ref(pract_id) if pract_id else _ref(pat_id))
     attester_ref = _ref(pract_id) if pract_id else (_ref(org_id) if org_id else _ref(pat_id))
-    custodian_ref = _ref(org_id) if org_id else _ref(pat_id)
 
     comp: Dict[str, Any] = {
         "resource": {
@@ -1414,7 +1466,6 @@ def build_rda_consulta(patient: PatientFullRecord,
             "title": "RDA Consulta",
             "confidentiality": "N",
             "attester": [{"mode": "legal", "party": {"reference": attester_ref}}],
-            "custodian": {"reference": custodian_ref},
             "event": [{
                 "period": {
                     "start": _fhir_datetime(visit.startDateTime),
@@ -1425,6 +1476,10 @@ def build_rda_consulta(patient: PatientFullRecord,
             "section": sections,
         }
     }
+    # Only an organization can be the custodian (FHIR R4). Without a provider
+    # there is none to name; it used to point to the patient.
+    if org_id:
+        comp["resource"]["custodian"] = {"reference": _ref(org_id)}
 
     bundle = _build_bundle_shell(
         bundle_id=(

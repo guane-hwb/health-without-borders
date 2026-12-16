@@ -631,8 +631,8 @@ class TestBuildCondition:
         with patch.object(terminology, "get_icd10_display", return_value=None), \
                 patch.object(terminology, "get_icd11_display", return_value=None):
             r = _build_condition(diag, "PT-VZ-001", "Condition-0")
-        assert r["code"]["coding"][0]["display"] == "Infección"
-        assert r["code"]["coding"][1] == {"system": r["code"]["coding"][1]["system"], "code": "CA07.0"}
+        # The CIE-11 coding needs the catalog's name, so without one it is left out.
+        assert [c["display"] for c in r["code"]["coding"]] == ["Infección"]
 
     def test_verification_status_has_system(self):
         diag = DiagnosisItem(icd10Code="J06.9", description="Infección respiratoria")
@@ -679,8 +679,15 @@ class TestBuildAllergyStatement:
         r = _build_allergy_statement(allergy, "PT-VZ-001", "Allergy-0")
         assert r["resourceType"] == "AllergyIntolerance"
         assert r["code"]["text"] == "Penicilina"
-        assert "reaction" in r
-        assert "note" in r
+
+    def test_reaction_and_notes_stay_out_of_the_rda(self):
+        """Both allergy profiles allow none; the database and the devices keep them."""
+        allergy = AllergyInfo(category=AllergyCategory.MEDICAMENTO, allergen="Penicilina",
+                               reaction="Habones", notes="Nota")
+        for r in (_build_allergy_statement(allergy, "PT-VZ-001", "Allergy-0"),
+                  _build_allergy_encounter(allergy, "PT-VZ-001", "Encounter-0", "Allergy-0")):
+            assert "reaction" not in r
+            assert "note" not in r
 
     def test_status_codings_have_systems(self):
         allergy = AllergyInfo(category=AllergyCategory.MEDICAMENTO, allergen="Penicilina")

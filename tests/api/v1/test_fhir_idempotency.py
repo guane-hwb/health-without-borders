@@ -182,9 +182,8 @@ def test_a_bundle_is_created_only_if_its_identifier_is_not_stored(mock_post, moc
     result = _gcp().send_bundle(BUNDLE)
 
     assert result["status"] == "success"
-    assert mock_post.call_args.kwargs["headers"]["If-None-Exist"] == (
-        "identifier=https://x/bundle-identifier|b-1"
-    )
+    # By value alone: bundles stored before 2026-12 have another system.
+    assert mock_post.call_args.kwargs["headers"]["If-None-Exist"] == "identifier=b-1"
 
 
 @patch("app.services.fhir.gcp.google.auth.default")

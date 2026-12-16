@@ -85,7 +85,7 @@ def test_a_bundle_is_posted_with_a_conditional_create(post):
     assert result == {"status": "success", "response": {"resourceType": "Bundle"}}
     assert post.call_args.args[0] == f"{BASE}/Bundle"
     headers = post.call_args.kwargs["headers"]
-    assert headers["If-None-Exist"] == "identifier=https://x/bundle-identifier|b-1"
+    assert headers["If-None-Exist"] == "identifier=b-1"
     assert headers["Content-Type"].startswith("application/fhir+json")
     assert "Authorization" not in headers
     assert post.call_args.kwargs["timeout"] == (
