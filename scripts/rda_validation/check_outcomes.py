@@ -7,10 +7,12 @@ Summarise the HL7 validator's output and fail on new errors.
 The validator writes one OperationOutcome per file, or a Bundle of them. Every
 issue is printed with its severity and location.
 
-The first run against the guide 1.0.3 (2026-12-03) found errors that predate
-the check (docs/architecture/fhir-rda.md § 5.1). They are listed in the
-baseline, one normalised line each: ids, UUIDs and list indexes are blanked so
-a line does not depend on the run. An error in the baseline is reported as
+The errors already known (docs/architecture/fhir-rda.md § 5.1) are listed in
+the baseline, one normalised line each: ids, UUIDs and list indexes are blanked
+so a line does not depend on the run. They come in three groups: HWB's own,
+those no bundle can avoid because the guide contradicts itself, and those that
+only follow from another error (a reference to a resource that has one). Only
+the first group measures what is left to do. An error in the baseline is reported as
 known; an error that is not makes the exit code 1, so the bundles cannot get
 worse while the known ones are fixed. A known error that no longer occurs is
 reported, to be removed from the baseline. --write-baseline rewrites it with
@@ -24,7 +26,7 @@ from collections import Counter
 from pathlib import Path
 
 HEADER = (
-    "# RDA profile errors known on 2026-12-03 (guide 1.0.3, validator 7.0.6).\n"
+    "# RDA profile errors known (guide 1.0.3, validator 7.0.6).\n"
     "# Written by check_outcomes.py --write-baseline; one normalised error per line.\n"
     "# Remove a line when its error is fixed; never add one to make CI pass\n"
     "# without saying why in the pull request.\n"
@@ -33,6 +35,51 @@ HEADER = (
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _INDEX = re.compile(r"\[\d+\]")
 _NUMBERED_ID = re.compile(r"\b([A-Z][A-Za-z]+)-\d+\b")
+
+
+OWN, GUIDE, DERIVED = "own", "guide", "derived"
+GROUP_TITLES = {
+    OWN: "HWB's own: what is left to do",
+    GUIDE: "The guide contradicts itself: no bundle can avoid them",
+    DERIVED: "They follow from another error in this list",
+}
+
+#: The guide 1.0.3 requires each of these and refuses it somewhere else.
+_GUIDE_DEFECTS = re.compile(
+    # Required in Patient.gender and in Encounter.diagnosis; their declared
+    # contexts are Patient and Procedure.
+    r"Extension(BiologicalGender|DiagnosisType) v[\d.]+ is not allowed to be used at this point"
+    # An invariant with a function FHIRPath does not have.
+    r"|The name toDate is not a known function name"
+    # A closed slicing whose discriminator has no fixed value.
+    r"|Could not match discriminator \(type\) for slice Encounter\.participant:AttenderPhysician"
+)
+
+#: A resource with an error matches no profile, so every reference to it and
+#: its slice of the bundle fail too.
+_CONSEQUENCES = re.compile(
+    r"Unable to find a profile match for"
+    r"|This element does not match any known slice defined in the profile"
+    r"|Slice 'Bundle\.entry:(Composition|Patient|Practitioner)Resource': a matching slice is required"
+)
+
+
+def group(error: str) -> str:
+    if _GUIDE_DEFECTS.search(error):
+        return GUIDE
+    return DERIVED if _CONSEQUENCES.search(error) else OWN
+
+
+def grouped(errors: set[str]) -> dict[str, list[str]]:
+    return {name: sorted(e for e in errors if group(e) == name) for name in GROUP_TITLES}
+
+
+def counts(errors: set[str]) -> str:
+    by_group = grouped(errors)
+    return (
+        f"{len(errors)} known: {len(by_group[OWN])} of HWB, {len(by_group[GUIDE])} of the guide, "
+        f"{len(by_group[DERIVED])} that follow from another"
+    )
 
 
 def normalise(text: str) -> str:
@@ -95,8 +142,12 @@ def main() -> int:
 
     print("Totals:", dict(totals))
     if args.write_baseline:
-        Path(args.baseline).write_text(HEADER + "\n".join(sorted(seen)) + "\n", encoding="utf-8")
-        print(f"Baseline written: {len(seen)} errors")
+        sections = [
+            f"#\n# {GROUP_TITLES[name]} ({len(errors)}).\n" + "".join(f"{e}\n" for e in errors)
+            for name, errors in grouped(seen).items()
+        ]
+        Path(args.baseline).write_text(HEADER + "".join(sections), encoding="utf-8")
+        print(f"Baseline written ({counts(seen)}).")
         return 0
     gone = sorted(known - seen)
     if gone:
@@ -108,7 +159,7 @@ def main() -> int:
         for key in sorted(set(new)):
             print("  +", key)
         return 1
-    print(f"No new errors ({len(seen)} known errors remain).")
+    print(f"No new errors ({counts(seen)}).")
     return 0
 
 

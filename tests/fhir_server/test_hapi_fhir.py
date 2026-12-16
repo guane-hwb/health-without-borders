@@ -73,3 +73,22 @@ def test_a_sync_stores_its_rda_bundles_once(client, monkeypatch):
     for bundle in sent:
         assert deliver(bundle)["status"] == "success"
         assert _stored(bundle)["total"] == 1
+
+
+def test_a_bundle_stored_with_the_old_identifier_system_is_not_duplicated():
+    """Until 2026-12 the identifier had another system; the value is the same UUID."""
+    backend = FHIRRestBackend(base_url=FHIR_SERVER_URL)
+    value = str(uuid.uuid4())
+
+    def bundle(system: str) -> dict:
+        return {
+            "resourceType": "Bundle", "type": "collection",
+            "identifier": {"system": f"https://fhir.minsalud.gov.co/rda/{system}", "value": value},
+        }
+
+    old, new = bundle("bundle-identifier"), bundle("NamingSystem/identifier-RDA")
+    assert backend.send_bundle(old)["status"] == "success"
+    assert backend.send_bundle(new)["status"] == "success"
+
+    assert _stored(old)["total"] == 1
+    assert _stored(new)["total"] == 0

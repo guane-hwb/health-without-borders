@@ -37,7 +37,7 @@ A bundle can be sent twice: the app retries a `/sync` that was slow, or the FHIR
 - **Deterministic bundle ids.** `Bundle.id` and `Bundle.identifier.value` are a UUID v5, the same every time the same document is built:
   - RDA-Consulta: from the visit's `encounterIdentifier`;
   - RDA-Paciente: from `patientId` and `background_data_hash`, so a changed background is a new document.
-- **Conditional create.** The GCP backend sends each bundle with `If-None-Exist: identifier=<system>|<value>`. When the FHIR Store already holds it, it answers `200` without creating anything, and that counts as delivered. A `412` (more than one match, left by sends before this existed) also counts as delivered.
+- **Conditional create.** The GCP backend sends each bundle with `If-None-Exist: identifier=<value>`. The value is a UUID, so the system is left out: bundles stored before 2026-12-16 carry another one. When the FHIR Store already holds it, it answers `200` without creating anything, and that counts as delivered. A `412` (more than one match, left by sends before this existed) also counts as delivered.
 - **One sender per patient.** Before sending, `/sync` claims the delivery in `patients.fhir_delivery_claimed_until`, under the row lock, and decides the bundles from the tracking columns read under that lock. A second `/sync` for the same patient that arrives meanwhile does not send; it answers `fhir_status: "in_progress"`, the app keeps the row pending, and its next attempt finds the bundles recorded. The claim is given back with the delivery record and expires after `FHIR_DELIVERY_CLAIM_SECONDS` (360 s, longer than any request can live), so a request that dies while sending does not hold it.
 
 Bundles sent before this change have random identifiers, so the first re-send of one of those is not recognised.
@@ -120,12 +120,46 @@ The Google Cloud Healthcare API FHIR Store validates these constraints before ac
 
 The FHIR Store checks base R4 only (§ 7), so a bundle it accepts is not necessarily what the RDA profiles ask for. The CI job **RDA profiles (HL7 validator)** closes that gap: it builds synthetic bundles from the app-shaped contract fixtures (`scripts/rda_validation/build_sample_bundles.py`), downloads the guide's conformance resources from Vulcano (`scripts/rda_validation/fetch_guide.sh`, guide `minsalud.fhir.co.rda` 1.0.3), and runs the official HL7 validator (`validator_cli.jar`, pinned version and SHA-256) against them. The bundles and the validator's report are kept as a build artifact for 7 days.
 
-**Known errors.** The first run (2026-12-03) found 75 distinct errors that predate the check: the bundles follow the Ministry's Postman collection v1.4, and the guide 1.0.3 asks for more or for something else in several places (bundle identifier system, entry slices, `Patient.contact`, required disability extension, `Practitioner.active` and `qualification`, `Encounter.serviceType` and `reasonCode`, `ConditionRDA` fixed to `confirmed` while AI diagnoses are sent as `provisional`…). They are listed, normalised, in `scripts/rda_validation/known_errors.txt`. The job fails on any error that is not in that list, so the bundles cannot get worse; a listed error that no longer occurs is reported so its line is removed. Some of them need product decisions before they can be fixed.
+**Known errors.** They are listed, normalised, in `scripts/rda_validation/known_errors.txt`. The job fails on any error that is not in that list, so the bundles cannot get worse; a listed error that no longer occurs is reported so its line is removed. The number of lines says little by itself, so the list and the job's summary split them in three groups (2026-12-16, over an RDA-Paciente and two RDA-Consulta shaped as the app sends them):
 
-**Product decisions of 2026-12-11.** Two of them were taken and fixed, which leaves 71 known errors:
+| Group | Lines | What it is |
+|---|---|---|
+| HWB's own | 29 | What is left to do. They come from the eight missing data below |
+| The guide's | 11 | The guide 1.0.3 requires something and refuses it elsewhere: no bundle can avoid them |
+| Consequences | 57 | A resource with an error matches no profile, so every reference to it and its slice of the bundle fail too |
 
-- Every visit diagnosis is sent as `confirmed`, as `ConditionRDA` fixes, whether a clinician or the AI coded it. The certainty the professional chose travels as the RIPS diagnosis type on `Encounter.diagnosis` (01 impresión diagnóstica, 02 confirmado nuevo, 03 confirmado repetido). Whether the code came from the AI is kept in the database (`source`, `model`, `generatedAt`) and is not in the RDA. A medical lead should validate this reading of the guide.
-- The guardians are no longer sent: `PatientRDA` allows no `Patient.contact`, and the guide has no profile for a related person. They stay in the database and on the patient and guardian devices. Bundles stored before the change keep them. The guardians are still part of `background_data_hash`, so a change to them resends an RDA-Paciente; leaving them out would have changed every stored hash and resent one for every patient.
+**What is missing.** HWB does not have these data, and none of them can be filled in without asking someone:
+
+| The guide requires | Today | Where it would come from |
+|---|---|---|
+| The visit's epicrisis as a PDF (`DocumentReferenceEPIRDA`, one per visit) | Not generated | The backend, from the stored visit |
+| CUPS code of the visit (`Encounter.serviceType`) | The API accepts it; the app does not ask | The consultation form |
+| External cause (`Encounter.reasonCode`) | The API accepts it; the app does not ask | The consultation form |
+| Profession and ReTHUS number (`Practitioner.qualification`) | Not stored | The user's account |
+| First surname of the professional, on its own | The app sends the full name as one text | The user's account |
+| Class and address of the institution (`Organization.type`, `address`) | The app sends its name and REPS code, typed by hand (`0` when empty) | The organization's record |
+| An institution in every visit (`Composition.custodian`) | Optional in the app | The organization's record |
+| Prescriptions as data: DCI code, purpose, frequency, route and dose | Free text | The consultation form |
+
+**Defects of the guide 1.0.3.** To be reported to the Ministry:
+
+- `ExtensionBiologicalGender` is required in `Patient.gender`, and its declared context only allows it in `Patient`. The same happens with `ExtensionDiagnosisType`: required in `Encounter.diagnosis`, allowed only in `Procedure`.
+- The one-year rule of the visit's period uses `toDate()` on a value the validator cannot apply it to ("not a known function name").
+- `Encounter.participant` is sliced, closed, by a `type` that has no fixed value.
+- With those three corrected in a local copy of the guide, two more appear in `BundleAmbulatoryRDA`, whose slices overlap: `ProcedureResources` declares no profile, so it matches every entry, and `PayorResources` accepts the same `PatientRDA` as `PatientResource`.
+
+In that corrected copy the patient, the background conditions, the family history, the medications, the diagnoses and the RDA-Paciente's allergies have no errors.
+
+**What the RDA says and what it leaves out.** Where the guide allows no place for a datum, it stays in the database, the app and the devices. Bundles stored before each change keep what they had.
+
+- **Diagnoses** (2026-12-11): every visit diagnosis is sent as `confirmed`, as `ConditionRDA` fixes, whether a clinician or the AI coded it. The certainty the professional chose travels as the RIPS diagnosis type on `Encounter.diagnosis` (01 impresión diagnóstica, 02 confirmado nuevo, 03 confirmado repetido). Whether the code came from the AI is kept in the database (`source`, `model`, `generatedAt`) and is not in the RDA. A medical lead should validate this reading of the guide.
+- **Guardians** (2026-12-11): not sent. `PatientRDA` allows no `Patient.contact`, and the guide has no profile for a related person. They are still part of `background_data_hash`, so a change to them resends an RDA-Paciente; leaving them out would have changed every stored hash and resent one for every patient.
+- **Address** (2026-12-16): municipality, country and zone. `PatientRDA` allows no street, department or postal code.
+- **Allergies** (2026-12-16): category and allergen. Both allergy profiles allow no reaction and no note, and define the text as the allergen's name. A medical lead should confirm that the RDA may go without the reaction.
+- **Discharge** (2026-12-16): HWB numbers its options differently from `CondicionyDestinoUsuarioEgreso`, and the number used to be sent as it was, so «alta médica» (04) reached the RDA as «referido a otra institución». Now each option is sent as what it means: alta voluntaria and alta médica as 01 (home), fallecido as 02, remitido as 04 (referred to another institution). A medical lead should confirm the equivalences.
+- **ICD-11**: only when the catalog has a name for the code, which the guide requires.
+
+How the check works:
 
 - The guide is published under CC BY-NC-SA 4.0, which the DPG Standard does not accept as an open license, so it is downloaded on every run and never committed.
 - Vulcano has no `package.tgz`: the script reads the list of resources from its artifacts page and fetches each one. It fails if the online version is not the one HWB targets, so a new guide is a deliberate change.
