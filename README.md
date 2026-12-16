@@ -17,7 +17,7 @@ This repository contains the source code for the Backend API of the Health Witho
 
 ## Key Features
 
-* **FHIR R4 Interoperability:** Generates RDA (Resumen Digital de Atención en Salud) bundles compliant with Colombia's Resolution 1888/2025 and the IHCE Implementation Guide.
+* **FHIR R4 Interoperability:** Generates RDA (Resumen Digital de Atención en Salud) bundles following Colombia's Resolution 1888/2025 and the IHCE Implementation Guide. CI checks them against the guide's profiles; the [known errors](docs/architecture/fhir-rda.md#51-profile-validation-in-ci) are listed and still to be fixed.
 * **AI-Assisted Medical Coding:** Gemini LLM integration for automated ICD-10/11 code extraction from clinical notes and family history coding.
 * **Offline-First:** Optimized sync endpoints for mobile devices with limited connectivity.
 * **Delta Sync:** Only new FHIR bundles are generated and sent — no duplicate transmissions.
@@ -55,7 +55,7 @@ health-without-borders/
 │   │       └── users.py              # User management
 │   ├── core/                         # Configuration & utilities
 │   ├── db/                           # Database layer (models, session)
-│   ├── schemas/                      # Pydantic models (RDA-compliant)
+│   ├── schemas/                      # Pydantic models (RDA fields)
 │   └── services/                     # Business logic layer
 │       ├── fhir/                     # FHIR Store abstraction (vendor-neutral)
 │       │   ├── base.py               # FHIRStoreBackend Protocol
