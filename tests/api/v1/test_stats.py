@@ -10,7 +10,7 @@ is what the service must cope with in the test environment.
 """
 
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,6 +21,9 @@ from app.core.security import get_password_hash
 from app.db.models import Organization, Patient, User, UserRole
 from app.main import app
 from app.services.stats_service import build_overview
+
+# These tests count one or two patients; suppression has its own tests.
+pytestmark = pytest.mark.usefixtures("count_every_cell")
 
 # ============================================================================
 # Seed helpers
@@ -728,3 +731,67 @@ def test_clinical_date_helper_accepts_datetimes_and_junk():
     assert stats_service._clinical_date(naive, tz) == date(2026, 6, 1)
     assert stats_service._clinical_date("nonsense", tz) is None
     assert stats_service._clinical_date(42, tz) is None
+
+
+def test_statistics_read_only_the_lists_they_count(db_session, monkeypatch):
+    """Audit 2026-11-04 be-nov26-estadisticas-recorren-todos-los-registros:
+    every request loaded each whole record, consent signatures included."""
+    from app.services import stats_service
+
+    _patient(
+        db_session, _org(db_session, "Org keys"), created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        record={
+            "guardianInfo": {"consent": {"signatureBase64": "S" * 1000}},
+            "allergies": [{"allergen": "Mani"}],
+            "vaccinationRecord": [],
+            "medicalHistory": [],
+        },
+    )
+    seen = []
+    real_fold = stats_service._fold_patient
+
+    def spy(acc, **kwargs):
+        seen.append(kwargs["record"])
+        return real_fold(acc, **kwargs)
+
+    monkeypatch.setattr(stats_service, "_fold_patient", spy)
+    stats_service.build_overview(db_session)
+
+    assert seen == [{"allergies": [{"allergen": "Mani"}], "vaccinationRecord": [],
+                     "medicalHistory": []}]
+
+
+
+def test_doses_and_visits_without_ids_or_names_still_count(db_session: Session):
+    """
+    Old records carry no vaccinationId, encounterIdentifier or vaccineName:
+    they are counted, just not deduplicated or named.
+    """
+    org = _org(db_session, "Org A")
+    dose = _dose("2026-06-02", name="")
+    dose.pop("vaccinationId")
+    visit = _encounter("2026-06-03T10:00:00")
+    visit.pop("encounterIdentifier")
+    _patient(
+        db_session,
+        org,
+        created_at=_utc(2026, 6, 1),
+        record={"vaccinationRecord": [dose, dict(dose)], "medicalHistory": [visit, dict(visit)]},
+    )
+
+    result = build_overview(db_session, organization_id=org.id, now=_now(2026, 7, 9))
+
+    assert result.totals.vaccine_doses == 2
+    assert result.totals.encounters == 2
+    by_code = {v.code: v for v in result.vaccines}
+    assert by_code["141"].count == 2
+
+
+def test_server_timestamp_helper_accepts_an_aware_value():
+    """PostgreSQL returns created_at with its zone; it is converted, not relabelled."""
+    from app.services import stats_service
+
+    bogota = timezone(timedelta(hours=-5))
+    late_utc = datetime(2026, 6, 2, 3, 0, tzinfo=timezone.utc)
+
+    assert stats_service._server_date(late_utc, bogota) == date(2026, 6, 1)

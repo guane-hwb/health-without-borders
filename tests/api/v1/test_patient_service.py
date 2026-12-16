@@ -18,6 +18,7 @@ from app.db.models import Patient
 from app.services.patient_service import (
     _find_patient_for_sync,
     compute_background_hash,
+    get_patient_by_document,
 )
 
 
@@ -141,14 +142,14 @@ def _persist(db, *, frontend_id, device_uid, doc="D-1"):
 
 def test_find_for_sync_matches_own_record_by_frontend_id(db_session):
     p = _persist(db_session, frontend_id="APP-1", device_uid="TAG-1")
-    # Bracelet replacement: same app id, brand-new tag not yet stored.
+    # Device replacement: same app id, brand-new tag not yet stored.
     found = _find_patient_for_sync(db_session, "APP-1", "TAG-NEW")
     assert found is not None and found.id == p.id
 
 
 def test_find_for_sync_resolves_cross_org_by_device_uid(db_session):
     p = _persist(db_session, frontend_id="APP-A", device_uid="TAG-SHARED")
-    # A different organization's app id, same physical bracelet.
+    # A different organization's app id, same physical patient device.
     found = _find_patient_for_sync(db_session, "APP-B-DIFFERENT", "TAG-SHARED")
     assert found is not None and found.id == p.id
 
@@ -161,3 +162,110 @@ def test_find_for_sync_returns_none_for_new_patient_without_tag(db_session):
 def test_find_for_sync_returns_none_when_tag_unknown(db_session):
     _persist(db_session, frontend_id="APP-A", device_uid="TAG-A")
     assert _find_patient_for_sync(db_session, "APP-UNKNOWN", "TAG-UNKNOWN") is None
+
+
+# ---------------------------------------------------------------------------
+# get_patient_by_document — identity lookup
+# ---------------------------------------------------------------------------
+
+
+def test_get_by_document_ignores_number_formatting(db_session):
+    p = _persist(db_session, frontend_id="APP-DOC", device_uid="TAG-DOC", doc="VZ-9876543")
+    p.document_type = "PT"
+    db_session.commit()
+
+    found = get_patient_by_document(db_session, "PT", "vz 987.6543")
+    assert found is not None and found.id == p.id
+
+
+def test_get_by_document_without_type_or_number_returns_none(db_session):
+    """An incomplete identity never matches, even if a record would."""
+    p = _persist(db_session, frontend_id="APP-DOC", device_uid="TAG-DOC", doc="VZ-9876543")
+    p.document_type = "PT"
+    db_session.commit()
+
+    assert get_patient_by_document(db_session, None, "VZ-9876543") is None
+    assert get_patient_by_document(db_session, "PT", None) is None
+    # Only separators: normalizes to an empty number.
+    assert get_patient_by_document(db_session, "PT", " - . ") is None
+
+
+def test_a_strict_lookup_with_an_empty_document_never_matches(db_session):
+    """Only separators normalize to "", the number of every undocumented patient."""
+    from datetime import date
+
+    from app.services.patient_service import find_patient_strict
+
+    p = _persist(db_session, frontend_id="APP-NODOC", device_uid="TAG-NODOC", doc="")
+    p.birth_date = date(2020, 1, 1)
+    db_session.commit()
+
+    for document_number in ("---", " - . ", ""):
+        assert find_patient_strict(
+            db_session, document_number=document_number, birth_date=date(2020, 1, 1),
+            first_name="Is", last_name="Ma",
+        ) is None
+
+
+def test_a_strict_lookup_with_more_candidates_than_the_cap_is_denied(db_session):
+    """be-oct26-busqueda-estricta-limit-sin-orden: ten rows in no fixed order."""
+    from datetime import date
+
+    from app.db.models import Patient
+    from app.services.patient_service import _CANDIDATE_LIMIT, find_patient_strict
+
+    for i in range(_CANDIDATE_LIMIT + 1):
+        db_session.add(Patient(
+            frontend_patient_id=f"DUP-{i}", organization_id="org-1", device_uid=f"UID-DUP-{i}",
+            document_type="PA", document_number="VZ-123", first_name="Ana", last_name="Diaz",
+            birth_date=date(2020, 1, 1), full_record_json={},
+        ))
+    db_session.commit()
+
+    assert find_patient_strict(
+        db_session, document_number="VZ-123", birth_date=date(2020, 1, 1),
+        first_name="Ana", last_name="Diaz",
+    ) is None
+
+
+# ---------------------------------------------------------------------------
+# Identity lock (audit 2026-11-04 be-nov26-guardia-de-identidad-duplicada-sin-restriccion)
+# ---------------------------------------------------------------------------
+
+
+def test_identity_lock_key_is_a_stable_signed_64_bit_number():
+    from app.services.patient_service import _identity_lock_key
+
+    key = _identity_lock_key("TI", "1122334455")
+    assert key == _identity_lock_key("TI", "1122334455")
+    assert key != _identity_lock_key("RC", "1122334455")
+    assert -(2**63) <= key < 2**63
+
+
+def test_identity_lock_is_taken_on_postgresql_with_the_canonical_number():
+    from unittest.mock import MagicMock
+
+    from app.services.patient_service import _identity_lock_key, _lock_identity
+
+    db = MagicMock()
+    db.get_bind.return_value.dialect.name = "postgresql"
+
+    _lock_identity(db, "TI", "vz 987.6543")
+
+    statement, params = db.execute.call_args.args
+    assert "pg_advisory_xact_lock" in str(statement)
+    assert params == {"key": _identity_lock_key("TI", "vz9876543")}
+
+
+def test_identity_lock_is_skipped_without_a_number_or_on_sqlite():
+    from unittest.mock import MagicMock
+
+    from app.services.patient_service import _lock_identity
+
+    db = MagicMock()
+    db.get_bind.return_value.dialect.name = "postgresql"
+    _lock_identity(db, "TI", "  ")
+    db.get_bind.return_value.dialect.name = "sqlite"
+    _lock_identity(db, "TI", "1122334455")
+
+    db.execute.assert_not_called()

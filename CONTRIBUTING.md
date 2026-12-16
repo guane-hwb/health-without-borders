@@ -26,6 +26,10 @@ Key takeaways from the QA plan:
 * **Testing:** Ensure all local tests pass (`uv run pytest`) before opening a PR.
 * **Schemas:** Respect the Pydantic schemas and our WHO ICD-10/11 mappings.
 
-## 4. Code of Conduct
+## 4. Licensing of Contributions
+
+By submitting a pull request, you agree that your contribution is licensed under the same [MIT License](LICENSE) that covers the project (inbound = outbound). No additional Contributor License Agreement (CLA) is required. See [PROJECT_CHARTER.md § 4](PROJECT_CHARTER.md#4-licensing-strategy-and-rationale).
+
+## 5. Code of Conduct
 
 This project and everyone participating in it is governed by the [Health Without Borders Code of Conduct](CODE_OF_CONDUCT.md). By participating, you are expected to uphold this code.

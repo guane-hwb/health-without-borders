@@ -7,6 +7,8 @@ Covers:
 - POST /api/v1/logout (H4: token revocation)
 - JWT protection on protected endpoints
 """
+from datetime import datetime, timedelta, timezone
+
 from fastapi.testclient import TestClient
 
 from app.core.security import get_password_hash
@@ -92,7 +94,7 @@ class TestLoginFailures:
         assert response.status_code == 401
         assert "Incorrect email or password" in response.json()["detail"]
 
-    def test_inactive_user_returns_400(self, client: TestClient, db_session):
+    def test_inactive_user_returns_401_with_code(self, client: TestClient, db_session):
         org = _create_org(db_session)
         _create_user(db_session, org.id, "inactive@hwb.org", "ValidPass123", is_active=False)
 
@@ -101,8 +103,8 @@ class TestLoginFailures:
             data={"username": "inactive@hwb.org", "password": "ValidPass123"},
         )
 
-        assert response.status_code == 400
-        assert "Inactive user" in response.json()["detail"]
+        assert response.status_code == 401
+        assert response.json() == {"detail": "Inactive user", "code": "user_inactive"}
 
     def test_empty_credentials_returns_422(self, client: TestClient, db_session):
         response = client.post("/api/v1/login/access-token", data={})
@@ -157,8 +159,12 @@ class TestTokenRefresh:
         tokens = self._setup_and_login(client, db_session)
         old_refresh = tokens["refresh_token"]
 
-        # First refresh succeeds
-        client.post("/api/v1/login/refresh", json={"refresh_token": old_refresh})
+        # First refresh succeeds, and the token it issued is used: the old one
+        # is no longer a retry after a lost response.
+        rotated = client.post("/api/v1/login/refresh", json={"refresh_token": old_refresh})
+        client.post(
+            "/api/v1/login/refresh", json={"refresh_token": rotated.json()["refresh_token"]}
+        )
 
         # Second attempt with same token fails (revoked)
         response = client.post(
@@ -204,6 +210,52 @@ class TestTokenRefresh:
 # ---------------------------------------------------------------------------
 # H4: Tests for logout / token revocation
 # ---------------------------------------------------------------------------
+
+class TestAppVersionLogging:
+    """N5: login and refresh log the build the client reports in X-App-Version."""
+
+    def _logged(self, app_log, prefix):
+        return [r.getMessage() for r in app_log.records if r.getMessage().startswith(prefix)]
+
+    def test_login_and_refresh_log_the_app_version(self, client: TestClient, db_session, app_log):
+        org = _create_org(db_session)
+        _create_user(db_session, org.id, "doctor@hwb.org", "SecurePass123")
+        headers = {"X-App-Version": "1.2.3+45 (android)"}
+
+        tokens = client.post(
+            "/api/v1/login/access-token",
+            data={"username": "doctor@hwb.org", "password": "SecurePass123"},
+            headers=headers,
+        ).json()
+        client.post(
+            "/api/v1/login/refresh",
+            json={"refresh_token": tokens["refresh_token"]},
+            headers=headers,
+        )
+
+        assert self._logged(app_log, "Login ") == [
+            "Login user_id=user-login-test role=doctor app_version=1.2.3+45 (android)"
+        ]
+        assert self._logged(app_log, "Refresh user_id") == [
+            "Refresh user_id=user-login-test role=doctor app_version=1.2.3+45 (android)"
+        ]
+
+    def test_a_missing_header_is_logged_as_none(self, client: TestClient, db_session, app_log):
+        org = _create_org(db_session)
+        _create_user(db_session, org.id, "doctor@hwb.org", "SecurePass123")
+
+        assert _login(client).status_code == 200
+        assert self._logged(app_log, "Login ") == [
+            "Login user_id=user-login-test role=doctor app_version=none"
+        ]
+
+    def test_a_failed_login_logs_no_version(self, client: TestClient, db_session, app_log):
+        org = _create_org(db_session)
+        _create_user(db_session, org.id, "doctor@hwb.org", "SecurePass123")
+
+        assert _login(client, password="wrong").status_code == 401
+        assert self._logged(app_log, "Login ") == []
+
 
 class TestLogout:
     def _setup_and_login(self, client, db_session):
@@ -299,7 +351,6 @@ class TestLogout:
 
     def test_logout_purges_expired_revoked_tokens(self, client: TestClient, db_session):
         """Logout removes revocation rows whose tokens have already expired."""
-        from datetime import datetime, timedelta, timezone
 
         db_session.add(RevokedToken(
             jti="expired-jti",
@@ -354,9 +405,8 @@ class TestLogout:
 
     def test_logout_with_token_missing_jti(self, client: TestClient, db_session):
         """Logout with a valid JWT that has no jti claim returns 401."""
-        from datetime import datetime, timedelta, timezone
 
-        from jose import jwt
+        import jwt
 
         from app.core.config import settings
 
@@ -377,6 +427,30 @@ class TestLogout:
 # ---------------------------------------------------------------------------
 # Tests: Protected endpoint behaviour with JWT
 # ---------------------------------------------------------------------------
+
+    def test_logout_ignores_a_non_refresh_token_in_the_body(
+        self, client: TestClient, db_session
+    ):
+        """
+        Only a refresh token is revoked from the body: an access token sent
+        there by mistake (here, another session's) is left alone.
+        """
+        tokens = self._setup_and_login(client, db_session)
+        other = _login(client, email="admin-logout@hwb.org", password="SecurePass123").json()
+
+        response = client.post(
+            "/api/v1/logout",
+            headers={"Authorization": f"Bearer {tokens['access_token']}"},
+            json={"refresh_token": other["access_token"]},
+        )
+        assert response.status_code == 204
+
+        response = client.get(
+            "/api/v1/users/",
+            headers={"Authorization": f"Bearer {other['access_token']}"},
+        )
+        assert response.status_code == 200
+
 
 class TestJWTProtection:
     def _get_token(self, client: TestClient, db_session, role: UserRole = UserRole.org_admin) -> str:
@@ -452,3 +526,84 @@ class TestJWTProtection:
             headers={"Authorization": f"Bearer {tokens['refresh_token']}"},
         )
         assert response.status_code == 401
+
+    def _encode(self, claims: dict) -> str:
+
+        import jwt
+
+        from app.core.config import settings
+
+        return jwt.encode(
+            {"exp": datetime.now(timezone.utc) + timedelta(hours=1), **claims},
+            settings.SECRET_KEY,
+            algorithm=settings.ALGORITHM,
+        )
+
+    def test_token_without_exp_returns_401(self, client: TestClient, db_session):
+        """A signed token with no expiry must not be accepted forever."""
+        import jwt
+
+        from app.core.config import settings
+
+        org = _create_org(db_session)
+        _create_user(db_session, org.id, "noexp@hwb.org", "ValidPass123")
+        token = jwt.encode(
+            {"sub": "noexp@hwb.org", "type": "access", "jti": "no-exp-jti"},
+            settings.SECRET_KEY,
+            algorithm=settings.ALGORITHM,
+        )
+
+        response = client.get("/api/v1/users/me", headers={"Authorization": f"Bearer {token}"})
+
+        assert response.status_code == 401
+
+    def test_token_without_subject_returns_401(self, client: TestClient, db_session):
+        token = self._encode({"type": "access", "jti": "no-sub-jti"})
+
+        response = client.get(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 401
+
+    def test_token_for_unknown_user_returns_401(self, client: TestClient, db_session):
+        from app.core.security import create_access_token
+
+        token = create_access_token("ghost@hwb.org")
+
+        response = client.get(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 401
+        assert response.json()["detail"] == "Could not validate credentials"
+
+    def test_token_for_inactive_user_returns_403(self, client: TestClient, db_session):
+        """A user deactivated after login can no longer use their access token."""
+        from app.core.security import create_access_token
+
+        org = _create_org(db_session)
+        _create_user(db_session, org.id, "inactive@hwb.org", "ValidPass123", is_active=False)
+        token = create_access_token("inactive@hwb.org")
+
+        response = client.get(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        # 403, not 401: the app must not try to refresh, and must keep (and
+        # later retry) its pending records instead of marking them blocked.
+        assert response.status_code == 403
+        assert response.json() == {"detail": "Inactive user", "code": "user_inactive"}
+
+    def test_token_without_jti_skips_revocation_check(self, client: TestClient, db_session):
+        """Tokens minted before JTI support still authenticate an active user."""
+        org = _create_org(db_session)
+        _create_user(db_session, org.id, "legacy@hwb.org", "ValidPass123")
+        token = self._encode({"sub": "legacy@hwb.org", "type": "access"})
+
+        response = client.get(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["email"] == "legacy@hwb.org"

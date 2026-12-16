@@ -3,9 +3,10 @@ from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import find_user_by_email, get_current_user
 from app.core.security import get_password_hash
 from app.db.models import Organization, Patient, User, UserRole
 from app.db.session import get_db
@@ -81,7 +82,7 @@ def create_organization(
     # Fail fast on a duplicate admin email BEFORE inserting anything, so the
     # caller gets a clean 400 and no partial state is created.
     if org_in.admin is not None:
-        existing_user = db.query(User).filter(User.email == org_in.admin.email).first()
+        existing_user = find_user_by_email(db, org_in.admin.email)
         if existing_user:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -104,13 +105,20 @@ def create_organization(
                 role=UserRole.org_admin,
                 is_active=True,
                 organization_id=new_org.id,
+                must_change_password=True,  # the superadmin chose it
             )
             db.add(admin_user)
 
         # Single commit: org + admin succeed or fail together.
         db.commit()
-    except HTTPException:
-        raise
+    except IntegrityError:
+        # The checks above passed, but a simultaneous request created the same
+        # organization name or administrator email first.
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The organization or its administrator email already exists.",
+        )
     except Exception:
         db.rollback()
         logger.exception(
@@ -159,16 +167,18 @@ def list_organizations(
         )
 
     # Aggregate membership counts in two grouped queries to avoid N+1 lookups.
-    user_counts = dict(
-        db.query(User.organization_id, func.count(User.id))
+    user_counts: dict[str, int] = {
+        org_id: count
+        for org_id, count in db.query(User.organization_id, func.count(User.id))
         .group_by(User.organization_id)
         .all()
-    )
-    patient_counts = dict(
-        db.query(Patient.organization_id, func.count(Patient.id))
+    }
+    patient_counts: dict[str, int] = {
+        org_id: count
+        for org_id, count in db.query(Patient.organization_id, func.count(Patient.id))
         .group_by(Patient.organization_id)
         .all()
-    )
+    }
     return [
         OrganizationResponse(
             id=o.id,
@@ -192,7 +202,8 @@ def update_organization_status(
     Activate or deactivate an organization (soft state change).
 
     Deactivating is the safe default for retiring an organization: it preserves
-    all users, patients and clinical history while blocking access.
+    all users, patients and clinical history while blocking access. It also
+    revokes every session of its users, so reactivating does not revive them.
 
     - **Allowed roles:** `superadmin` only.
     - **Guards:** a superadmin cannot deactivate their own organization.
@@ -221,6 +232,12 @@ def update_organization_status(
             detail="You cannot deactivate your own organization.",
         )
 
+    if org.is_active and org_in.is_active is False:
+        # Revoke every session of its users: reactivating the organization
+        # later must not bring back tokens issued before (a stolen one included).
+        db.query(User).filter(User.organization_id == org.id).update(
+            {User.token_version: User.token_version + 1}, synchronize_session=False
+        )
     org.is_active = org_in.is_active
     db.commit()
     db.refresh(org)
@@ -255,6 +272,8 @@ def delete_organization(
     - `403`: Caller is not a `superadmin`, or is deleting their own organization.
     - `404`: Organization not found.
     - `409`: Organization still has patients.
+    - `409`: Organization has a `superadmin` account.
+    - `409`: Its users are referenced by audit records (deactivate it instead).
     """
     if current_user.role != UserRole.superadmin:
         raise HTTPException(
@@ -288,6 +307,19 @@ def delete_organization(
             ),
         )
 
+    has_superadmin = (
+        db.query(User.id)
+        .filter(User.organization_id == org.id, User.role == UserRole.superadmin)
+        .first()
+    )
+    if has_superadmin is not None:
+        # /users never lets anyone manage a superadmin; the cascade below must
+        # not become a back door for removing one.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Organization has a superadmin account and cannot be deleted.",
+        )
+
     try:
         # Cascade: remove the organization's user accounts first (they FK to the
         # organization), then the organization itself — one atomic transaction.
@@ -298,6 +330,15 @@ def delete_organization(
         )
         db.delete(org)
         db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Users of this organization are referenced by audit records. "
+                "Deactivate the organization instead."
+            ),
+        )
     except Exception:
         db.rollback()
         logger.exception(

@@ -20,7 +20,11 @@ Coverage targets (Codecov patch report):
 All tests are pure-Python — no DB, no HTTP client.
 """
 
+import json
 from datetime import date, datetime
+from unittest.mock import patch
+
+import pytest
 
 from app.schemas.patient import (
     Address,
@@ -34,8 +38,11 @@ from app.schemas.patient import (
     ClinicalEvaluation,
     DiagnosisItem,
     DiagnosisType,
+    DisabilityCategory,
+    Ethnicity,
     FamilyHistoryItem,
     FamilyRelationship,
+    GenderIdentity,
     GuardianInfo,
     IncapacityInfo,
     IncapacityScope,
@@ -77,6 +84,7 @@ from app.services.fhir_service import (
     _environment_display,
     _family_rel_display,
     _fhir_datetime,
+    _fhir_id,
     _modality_display,
     _patient_id,
     _risk_factor_display,
@@ -88,6 +96,7 @@ from app.services.fhir_service import (
     build_rda_paciente,
     convert_to_fhir_rda,
 )
+from app.services.terminology import terminology
 
 # ============================================================================
 # FIXTURES — minimal valid patient record
@@ -265,11 +274,19 @@ class TestFhirDatetime:
         result = _fhir_datetime(None)
         assert result.endswith("Z")
 
-    def test_datetime_object(self):
-        dt = datetime(2026, 1, 15, 9, 0, 0)
-        result = _fhir_datetime(dt)
-        assert "2026-01-15" in result
-        assert result.endswith("Z")
+    def test_naive_datetime_is_local_time(self):
+        """The app sends local wall-clock time; it must not become UTC (poc14)."""
+        dt = datetime(2026, 9, 22, 10, 30, 0)
+        assert _fhir_datetime(dt) == "2026-09-22T10:30:00-05:00"
+
+    def test_aware_datetimes_keep_their_offset(self):
+        from datetime import timedelta, timezone
+
+        minus_five = datetime(2026, 9, 22, 10, 30, tzinfo=timezone(timedelta(hours=-5)))
+        utc = datetime(2026, 9, 22, 15, 30, tzinfo=timezone.utc)
+        assert _fhir_datetime(minus_five) == "2026-09-22T10:30:00-05:00"
+        assert _fhir_datetime(utc) == "2026-09-22T15:30:00+00:00"
+        assert not _fhir_datetime(minus_five).endswith("Z")
 
     def test_date_object(self):
         d = date(2020, 1, 1)
@@ -320,7 +337,7 @@ class TestDisplayHelpers:
         assert _family_rel_display(FamilyRelationship.PADRES) == "Padres"
 
     def test_diag_type_display(self):
-        assert _diag_type_display(DiagnosisType.IMPRESION_DIAGNOSTICA) == "Impresión diagnóstica"
+        assert _diag_type_display(DiagnosisType.IMPRESION_DIAGNOSTICA) == "Impresión Diagnóstica"
         assert _diag_type_display(DiagnosisType.CONFIRMADO_NUEVO) == "Confirmado Nuevo"
 
     def test_risk_factor_display(self):
@@ -353,9 +370,10 @@ class TestDisplayHelpers:
 
 
 class TestPatientId:
-    def test_patient_id_format(self):
+    def test_patient_id_is_derived_from_the_document(self):
         patient = _make_patient()
-        assert _patient_id(patient) == "PT-VZ-9876543"
+        assert _patient_id(patient) == _fhir_id("Patient", "PT", "VZ-9876543")
+        assert _patient_id(patient) == _patient_id(_make_patient())  # stable
 
 
 class TestAssignFullUrls:
@@ -404,7 +422,7 @@ class TestBuildPatientResource:
         patient = _make_patient()
         r = _build_patient_resource(patient)
         assert r["resourceType"] == "Patient"
-        assert r["id"] == "PT-VZ-9876543"
+        assert r["id"] == _fhir_id("Patient", "PT", "VZ-9876543")
         assert r["active"] is True
         assert r["gender"] == "male"
         assert r["birthDate"] == "2020-01-01"
@@ -429,17 +447,36 @@ class TestBuildPatientResource:
         gg_ext = r["_gender"]["extension"][0]
         assert gg_ext["valueCoding"]["code"] == "01"  # Hombre
 
-    def test_guardian_contact_included(self):
+    def test_guardian_is_not_in_the_rda(self):
+        """PatientRDA allows no Patient.contact: the guardian stays in the database."""
         patient = _make_patient(with_guardian=True)
         r = _build_patient_resource(patient)
-        assert "contact" in r
-        assert r["contact"][0]["name"]["text"] == "María Pérez"
+        assert "contact" not in r
+        assert "María Pérez" not in json.dumps(r)
 
     def test_no_street_omits_line(self):
         patient = _make_patient()
         patient.patientInfo.address.street = None
         r = _build_patient_resource(patient)
         assert "line" not in r["address"][0]
+
+    def test_optional_identity_extensions(self):
+        patient = _make_patient()
+        patient.patientInfo.ethnicity = Ethnicity.INDIGENA
+        patient.patientInfo.disabilityCategory = DisabilityCategory.VISUAL
+        patient.patientInfo.genderIdentity = GenderIdentity.NO_DECLARA
+        r = _build_patient_resource(patient)
+        codes = {e["url"].rsplit("/", 1)[-1]: e["valueCoding"]["code"] for e in r["extension"]}
+        assert codes["ExtensionPatientEthnicity"] == "1"
+        assert codes["ExtensionPatientDisability"] == "02"
+        assert codes["ExtensionPatientGenderIdentity"] == "05"
+
+    def test_identity_extensions_omitted_when_absent(self):
+        r = _build_patient_resource(_make_patient())
+        urls = [e["url"] for e in r["extension"]]
+        assert not any(
+            u.endswith(("Ethnicity", "Disability", "GenderIdentity")) for u in urls
+        )
 
 
 class TestBuildOrganizationIps:
@@ -450,7 +487,8 @@ class TestBuildOrganizationIps:
         provider = ProviderInfo(repsCode="540015400101", name="Hospital Meoz", nitNumber="890500600")
         r = _build_organization_ips(provider)
         assert r["resourceType"] == "Organization"
-        assert r["id"] == "540015400101"
+        assert r["id"] == _fhir_id("Organization", "REPS", "540015400101")
+        assert r["identifier"][1]["value"] == "540015400101"
         # Two identifiers: NIT + CodigoPrestador
         assert len(r["identifier"]) == 2
 
@@ -470,7 +508,8 @@ class TestBuildOrganizationEapb:
     def test_basic_structure(self):
         r = _build_organization_eapb(PayerInfo(code="EPS001", name="EPS Test"))
         assert r["resourceType"] == "Organization"
-        assert r["id"] == "EPS001"
+        assert r["id"] == _fhir_id("Organization", "EAPB", "EPS001")
+        assert r["identifier"] == [{"use": "official", "value": "EPS001"}]
         assert r["name"] == "EPS Test"
 
 
@@ -507,13 +546,16 @@ class TestBuildLocation:
         provider = ProviderInfo(repsCode="540015400101", name="Hospital Meoz",
                                 locationSeatCode="540015400101-01")
         r = _build_location(provider)
-        assert r["id"] == "540015400101-01"
+        assert r["id"] == _fhir_id("Location", "REPS", "540015400101-01")
+        assert r["identifier"][0]["value"] == "540015400101-01"
         assert r["name"] == "Hospital Meoz"
 
     def test_defaults_seat_code_when_absent(self):
         provider = ProviderInfo(repsCode="540015400101", name="Hospital Meoz")
         r = _build_location(provider)
-        assert r["id"] == "540015400101-01"  # defaults to repsCode-01
+        # defaults to repsCode-01
+        assert r["identifier"][0]["value"] == "540015400101-01"
+        assert r["id"] == _fhir_id("Location", "REPS", "540015400101-01")
 
 
 class TestBuildEncounter:
@@ -543,13 +585,54 @@ class TestBuildEncounter:
         r = _build_encounter(visit, "PT-VZ-001", None, None, None, "Encounter-0")
         assert r["participant"][0]["individual"]["display"] == "Dr. Fallback"
 
+    def test_service_cups_and_external_cause_codings(self):
+        visit = _make_visit()
+        visit.healthcareServiceCode = "328"
+        visit.healthcareServiceDisplay = "Medicina general"
+        visit.cupsCode = "890201"
+        visit.externalCause = "38"
+        r = _build_encounter(visit, "PT-VZ-001", None, None, None, "Encounter-0")
+
+        service = next(t["coding"][0] for t in r["type"]
+                       if t["coding"][0]["system"].endswith("REPShealthcareServices"))
+        assert service["code"] == "328"
+        assert service["display"] == "Medicina general"
+        # Display fields are optional and fall back to an empty string.
+        assert r["serviceType"]["coding"][0]["code"] == "890201"
+        assert r["serviceType"]["coding"][0]["display"] == ""
+        assert r["reasonCode"][0]["coding"][0]["code"] == "38"
+        assert r["reasonCode"][0]["coding"][0]["display"] == ""
+
+    def test_optional_codings_omitted_when_absent(self):
+        r = _build_encounter(_make_visit(), "PT-VZ-001", None, None, None, "Encounter-0")
+        assert len(r["type"]) == 3
+        assert "serviceType" not in r
+        assert "reasonCode" not in r
+
+    def test_no_location_id_uses_location_display(self):
+        visit = _make_visit()
+        visit.location = "Puesto de salud La Parada"
+        r = _build_encounter(visit, "PT-VZ-001", None, None, None, "Encounter-0")
+        assert r["location"] == [{"location": {"display": "Puesto de salud La Parada"}}]
+
 
 class TestBuildCondition:
     def test_basic_condition(self):
         diag = DiagnosisItem(icd10Code="J06.9", description="Infección respiratoria")
         r = _build_condition(diag, "PT-VZ-001", "Condition-0")
         assert r["resourceType"] == "Condition"
-        assert r["code"]["coding"][0]["code"] == "J06.9"
+        # Sent as the IHCE catalog writes it; named as the catalog names it.
+        assert r["code"]["coding"][0]["code"] == "J069"
+        assert r["code"]["coding"][0]["display"] == terminology.get_icd10_display("J069")
+        assert r["code"]["text"] == "Infección respiratoria"
+
+    def test_display_falls_back_to_the_description_when_the_catalog_has_no_name(self):
+        diag = DiagnosisItem(icd10Code="J069", icd11Code="CA07.0", description="Infección")
+        with patch.object(terminology, "get_icd10_display", return_value=None), \
+                patch.object(terminology, "get_icd11_display", return_value=None):
+            r = _build_condition(diag, "PT-VZ-001", "Condition-0")
+        assert r["code"]["coding"][0]["display"] == "Infección"
+        assert r["code"]["coding"][1] == {"system": r["code"]["coding"][1]["system"], "code": "CA07.0"}
 
     def test_verification_status_has_system(self):
         diag = DiagnosisItem(icd10Code="J06.9", description="Infección respiratoria")
@@ -650,6 +733,13 @@ class TestBuildMedicationStatement:
         med = MedicationStatementItem(medicationName="Medicamento genérico")
         r = _build_medication_statement(med, "PT-VZ-001", "MedStmt-0")
         assert r["medicationCodeableConcept"]["text"] == "Medicamento genérico"
+        assert "dosage" not in r
+        assert "note" not in r
+
+    def test_notes_included(self):
+        med = MedicationStatementItem(medicationName="Metformina", notes="Tomar con comida")
+        r = _build_medication_statement(med, "PT-VZ-001", "MedStmt-0")
+        assert r["note"] == [{"text": "Tomar con comida"}]
 
 
 class TestBuildMedicationRequest:
@@ -767,6 +857,31 @@ class TestBuildRdaPaciente:
         bundle = build_rda_paciente(patient)
         comp = bundle["entry"][0]["resource"]
         assert "event" in comp
+
+    @staticmethod
+    def _medication_section(bundle):
+        comp = bundle["entry"][0]["resource"]
+        return next(s for s in comp["section"] if s["title"] == "Historial de medicamentos")
+
+    def test_includes_background_medications(self):
+        patient = _make_patient()
+        patient.backgroundHistory.medications = [
+            MedicationStatementItem(medicationName="Metformina", dciCode="A10BA02"),
+            MedicationStatementItem(medicationName="Losartán"),
+        ]
+        bundle = build_rda_paciente(patient)
+
+        meds = [e for e in bundle["entry"]
+                if e["resource"]["resourceType"] == "MedicationStatement"]
+        assert len(meds) == 2
+        section = self._medication_section(bundle)
+        assert [r["reference"] for r in section["entry"]] == [m["fullUrl"] for m in meds]
+
+    def test_no_medications_marks_section_empty(self):
+        bundle = build_rda_paciente(_make_patient())
+        section = self._medication_section(bundle)
+        assert "entry" not in section
+        assert section["emptyReason"]["coding"][0]["code"] == "nilknown"
 
 
 class TestBuildRdaConsulta:
@@ -922,3 +1037,173 @@ class TestConvertToFhirRda:
         )
         assert len(bundles) == 1  # Only RDA-Paciente (no new visits)
         assert new_ids == []
+
+
+
+# ============================================================================
+# Optional parts of a visit and an address
+# ============================================================================
+
+def _resource_types(bundle):
+    return [e["resource"]["resourceType"] for e in bundle["entry"]]
+
+
+def test_visit_without_practitioner_has_no_practitioner_resource():
+    visit = _make_visit(with_practitioner=False)
+    bundle = build_rda_consulta(_make_patient(visit_override=visit), visit)
+
+    assert "Practitioner" not in _resource_types(bundle)
+    encounter = next(e["resource"] for e in bundle["entry"]
+                     if e["resource"]["resourceType"] == "Encounter")
+    assert "participant" not in encounter
+
+
+def test_visit_without_diagnoses_leaves_the_encounter_without_them():
+    """FHIR forbids empty arrays: no diagnosis means no Encounter.diagnosis."""
+    visit = _make_visit(with_diagnosis=False)
+    bundle = build_rda_consulta(_make_patient(visit_override=visit), visit)
+
+    encounter = next(e["resource"] for e in bundle["entry"]
+                     if e["resource"]["resourceType"] == "Encounter")
+    assert "diagnosis" not in encounter
+    assert "Condition" not in _resource_types(bundle)
+
+
+def test_payer_without_code_gives_an_empty_payer_section():
+    visit = _make_visit()
+    visit.payer = PayerInfo(name="EPS sin código")
+    bundle = build_rda_consulta(_make_patient(visit_override=visit), visit)
+
+    composition = bundle["entry"][0]["resource"]
+    payer_section = next(s for s in composition["section"] if s["code"]["coding"][0]["code"] == "48768-6")
+    assert "entry" not in payer_section or payer_section["entry"] == []
+    orgs = [e["resource"] for e in bundle["entry"] if e["resource"]["resourceType"] == "Organization"]
+    assert all("EPS" not in (o.get("name") or "") for o in orgs)
+
+
+def test_address_without_state_has_no_state():
+    patient = _make_patient()
+    patient.patientInfo.address.state = None
+
+    address = _build_patient_resource(patient)["address"][0]
+
+    assert "state" not in address
+    assert address["city"] == "Cúcuta"
+
+
+def test_fullurl_rewrite_keeps_existing_urls_and_unknown_references():
+    """An entry without id keeps the fullUrl it has; a #ref to nothing stays."""
+    bundle = {
+        "entry": [
+            {"fullUrl": "urn:uuid:given", "resource": {"resourceType": "Basic"}},
+            {"resource": {"resourceType": "Patient", "id": "Patient-0"}},
+            {"resource": {
+                "resourceType": "Observation",
+                "id": "Obs-0",
+                "subject": {"reference": "#Patient-0"},
+                "focus": [{"reference": "#Missing-0"}],
+            }},
+        ]
+    }
+
+    result = _assign_fullurls_and_rewrite_refs(bundle)
+
+    assert result["entry"][0]["fullUrl"] == "urn:uuid:given"
+    observation = result["entry"][2]["resource"]
+    assert observation["subject"]["reference"] == result["entry"][1]["fullUrl"]
+    assert observation["focus"][0]["reference"] == "#Missing-0"
+
+
+def test_every_country_has_a_display_name():
+    """_country_coding relies on it to always send Coding.display."""
+    from app.services import iso3166
+
+    assert all(name for _, _, _, name in iso3166._COUNTRIES)
+
+
+# --- Displays and diagnosis roles as the RDA guide 1.0.3 has them (backend
+# audit 2026-11-30, be-30nov26-displays-fhir-de-modalidad-y-rol-de-diagnostico) ---
+
+
+def _encounter(bundle):
+    return next(e["resource"] for e in bundle["entry"]
+                if e["resource"]["resourceType"] == "Encounter")
+
+
+def _diagnoses(n):
+    return [
+        DiagnosisItem(icd10Code="J06.9", icd11Code="CA0Z", description=f"Diagnóstico {i}")
+        for i in range(n)
+    ]
+
+
+def test_the_main_diagnosis_and_the_comorbidities_follow_the_guide_slices():
+    visit = _make_visit().model_copy(update={"diagnosis": _diagnoses(3)})
+
+    entries = _encounter(build_rda_consulta(_make_patient(), visit))["diagnosis"]
+
+    assert [(d["id"], d["rank"], d["use"]["coding"][0]["code"], d["use"]["coding"][0]["display"])
+            for d in entries] == [
+        ("MainDiagnosis", 1, "8319008", "diagnóstico primario"),
+        ("Comorbidity-1", 2, "398192003", "comorbilidades"),
+        ("Comorbidity-2", 3, "398192003", "comorbilidades"),
+    ]
+    assert "extension" in entries[0]  # the RIPS type of the principal diagnosis
+    assert all("extension" not in d for d in entries[1:])
+
+
+def test_the_encounter_lists_four_diagnoses_and_the_composition_all(caplog):
+    import logging
+
+    visit = _make_visit().model_copy(update={"diagnosis": _diagnoses(6)})
+    logger = logging.getLogger("app.services.fhir_service")
+    logger.addHandler(caplog.handler)  # the app's logging config does not propagate
+    caplog.set_level(logging.WARNING, logger="app.services.fhir_service")
+    try:
+        bundle = build_rda_consulta(_make_patient(), visit)
+    finally:
+        logger.removeHandler(caplog.handler)
+
+    assert [d["id"] for d in _encounter(bundle)["diagnosis"]] == [
+        "MainDiagnosis", "Comorbidity-1", "Comorbidity-2", "Comorbidity-3",
+    ]
+    conditions = [e for e in bundle["entry"] if e["resource"]["resourceType"] == "Condition"]
+    assert len(conditions) == 6
+    assert "Visit has 6 diagnoses; the Encounter lists the first 4" in caplog.text
+
+
+@pytest.mark.parametrize("code, display", [
+    ("01", "Intramural"),
+    ("02", "Extramural unidad móvil"),
+    ("03", "Extramural domiciliaria"),
+    ("04", "Extramural jornada de salud"),
+    ("05", "Extramural (atención pre hospitalaria o transporte asistencial)"),
+    ("06", "Telemedicina interactiva"),
+    ("07", "Telemedicina no interactiva"),
+    ("08", "Telemedicina - Telexperticia"),
+    ("09", "Telemedicina - Telemonitoreo"),
+])
+def test_modality_display_matches_the_guide(code, display):
+    from app.schemas.patient import CareModality
+    from app.services.fhir_service import _modality_display
+
+    assert CareModality(code)  # every code the app may send has a display
+    assert _modality_display(code) == display
+
+
+def test_other_displays_match_the_guide():
+    from types import SimpleNamespace
+
+    from app.services.fhir_service import (
+        _allergy_category_display,
+        _doc_type_display,
+        _gender_group_display,
+        _service_group_display,
+    )
+
+    assert _gender_group_display(SimpleNamespace(value="03")) == "Indeterminado o Intersexual"
+    assert _allergy_category_display(SimpleNamespace(value="04")) == (
+        "Sustancia que entran en contacto con la piel"
+    )
+    assert _doc_type_display("TI") == "Tarjeta de Identidad"
+    assert _service_group_display("02") == "Apoyo diagnóstico y complementación terapéutica"

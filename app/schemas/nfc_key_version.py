@@ -7,9 +7,12 @@ from pydantic import AwareDatetime, BaseModel, Field
 class NfcKeyVersionEntry(BaseModel):
     """One sighting: a chip was read, and this is the version that opened it."""
 
-    device_uid: str = Field(..., min_length=1, description="Hardware tag UID")
+    device_uid: str = Field(
+        ..., min_length=1, max_length=128,
+        description="Hardware tag UID. Stored only as an HMAC (device_ref)",
+    )
     device_role: str = Field(
-        "patient", description="'patient' bracelet or 'guardian' card"
+        "patient", description="'patient' or 'guardian' device"
     )
     key_version: int = Field(..., ge=0, le=255, description="Version observed")
     had_header: bool = Field(
@@ -26,7 +29,8 @@ class NfcKeyVersionEntry(BaseModel):
 
 
 class NfcKeyVersionSyncRequest(BaseModel):
-    entries: List[NfcKeyVersionEntry] = Field(..., min_length=1)
+    # The app uploads every pending sighting at once; the cap only bounds a request.
+    entries: List[NfcKeyVersionEntry] = Field(..., min_length=1, max_length=5000)
 
 
 class NfcKeyVersionSyncResponse(BaseModel):

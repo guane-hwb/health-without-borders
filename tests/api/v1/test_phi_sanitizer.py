@@ -6,6 +6,7 @@ Unit tests for app/core/phi_sanitizer.py
 from app.core.phi_sanitizer import (
     mask_id,
     mask_name,
+    pseudonym,
     safe_doc_ref,
     safe_patient_ref,
     sanitize_error_body,
@@ -96,11 +97,12 @@ class TestSafePatientRef:
 class TestSafeDocRef:
     def test_normal_document(self):
         result = safe_doc_ref("CC", "1098765432")
-        assert result == "CC:109***432"
+        assert result.startswith("CC:ref:") and len(result) == len("CC:ref:") + 10
+        assert "1098765432" not in result
 
     def test_short_document(self):
         result = safe_doc_ref("PT", "VZ-12")
-        assert result == "PT:***"
+        assert result.startswith("PT:ref:")
 
     def test_none_type(self):
         result = safe_doc_ref(None, None)
@@ -123,11 +125,24 @@ class TestSanitizeErrorBody:
         assert sanitize_error_body(body) == body
 
     def test_truncates_long_body(self):
-        body = "x" * 1000
+        body = '{"detail": "' + "x" * 1000 + '"}'
         result = sanitize_error_body(body, max_length=100)
         assert len(result) < 200
         assert "truncated" in result
-        assert "1000 chars total" in result
+        assert f"{len(body)} chars total" in result
+
+    def test_google_api_error_keeps_only_code_and_status(self):
+        """V4: the message of a Healthcare API error can quote patient values."""
+        body = (
+            '{"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": '
+            '"invalid value \'Pérez Rodríguez\' at Patient.name[0].family"}}'
+        )
+        result = sanitize_error_body(body)
+        assert result == "Google API error code=400 status=INVALID_ARGUMENT"
+
+    def test_a_body_that_is_not_json_is_reported_by_its_length(self):
+        body = "Bad Request: patient Juan Pérez 1098765432 already exists"
+        assert sanitize_error_body(body) == f"<non-JSON body, {len(body)} chars>"
 
     def test_redacts_family_name(self):
         body = '{"family": "Pérez Rodríguez", "given": ["Juan"]}'
@@ -168,3 +183,60 @@ class TestSanitizeErrorBody:
         assert "Juan Carlos" not in result
         assert "María" not in result
         assert "[REDACTED]" in result
+    def test_operation_outcome_keeps_only_severity_and_code(self):
+        body = (
+            '{"resourceType": "OperationOutcome", "issue": ['
+            '{"severity": "error", "code": "invalid", '
+            '"diagnostics": "Patient.birthDate 2019-05-05 for Juan Perez"}, '
+            '"not-an-issue"]}'
+        )
+        result = sanitize_error_body(body)
+        assert result == "OperationOutcome issues=[error/invalid]"
+
+    def test_json_that_is_not_an_operation_outcome_is_redacted(self):
+        body = '["Juan Perez", {"birthDate": "2019-05-05"}]'
+        result = sanitize_error_body(body)
+        assert "2019-05-05" not in result
+        assert result.startswith('["Juan Perez"')
+
+    def test_redacts_birth_date_and_diagnostics(self):
+        body = '{"birthDate": "2019-05-05", "diagnostics": "bad value Juan"}'
+        result = sanitize_error_body(body)
+        assert "2019-05-05" not in result
+        assert "Juan" not in result
+
+    def test_value_cut_by_truncation_is_still_redacted(self):
+        """Redaction runs on the full body, so truncation cannot split a value
+        and leave its opening part unmatched by the pattern."""
+        body = '{"a": "' + "x" * 480 + '", "family": "Perez Rodriguez Largo"}'
+        result = sanitize_error_body(body, max_length=500)
+        assert "Perez" not in result
+        assert "truncated" in result
+
+
+# ============================================================================
+# pseudonym (be-oct26-mask-id-conserva-parte-del-uid)
+# ============================================================================
+
+
+class TestPseudonym:
+    UID = "04:5B:2C:9A:71:3E:80"
+
+    def test_no_character_of_the_value_is_kept(self):
+        ref = pseudonym(self.UID)
+        assert ref.startswith("ref:") and len(ref) == 14
+        assert "04:" not in ref and ":80" not in ref
+
+    def test_the_same_value_gives_the_same_reference(self):
+        assert pseudonym(self.UID) == pseudonym(f" {self.UID} ")
+        assert pseudonym(self.UID) != pseudonym("04:5B:2C:9A:71:3E:81")
+
+    def test_it_depends_on_the_secret_key(self, monkeypatch):
+        from app.core.config import settings
+
+        before = pseudonym(self.UID)
+        monkeypatch.setattr(settings, "SECRET_KEY", "otra-clave-de-prueba-muy-larga-0123456789")
+        assert pseudonym(self.UID) != before
+
+    def test_empty_values(self):
+        assert pseudonym(None) == pseudonym("  ") == "unknown"

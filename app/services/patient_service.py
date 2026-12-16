@@ -1,22 +1,27 @@
+import copy
 import hashlib
 import json
 import logging
-from datetime import date
-from typing import Optional
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Optional
 
-from sqlalchemy import func
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func, text
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.phi_sanitizer import mask_id, safe_patient_ref
+from app.core.config import settings
+from app.core.phi_sanitizer import pseudonym, safe_patient_ref
 from app.core.text_normalizer import (
     DOCUMENT_SEPARATORS,
     normalize_document_number,
+    normalize_text,
     text_matches,
 )
+from app.db.errors import violates
 from app.db.models import Patient, RetiredDeviceUid
-from app.schemas.patient import PatientFullRecord
-from app.services.record_merger import merge_patient_records
+from app.schemas.patient import UNKNOWN_NATIONALITY_CODE, PatientFullRecord, PatientInfo
+from app.services.iso3166 import to_alpha3
+from app.services.record_merger import drops_declarative_items, merge_patient_records
 
 # Setup Logger
 logger = logging.getLogger(__name__)
@@ -24,13 +29,50 @@ logger = logging.getLogger(__name__)
 
 class DeviceUidConflictError(Exception):
     """
-    Raised when a patient sync would bind a ``device_uid`` (NFC tag / bracelet)
+    Raised when a patient sync would bind a ``device_uid`` (NFC tag / patient device)
     that is already registered to a different patient.
 
     ``device_uid`` is globally unique, so this covers both a brand-new patient
-    reusing an existing tag and a bracelet replacement that points an existing
+    reusing an existing tag and a device replacement that points an existing
     patient at a tag owned by someone else. The API layer maps this to a
     ``409 Conflict`` instead of a generic ``500``.
+    """
+
+
+class ConcurrentSyncError(Exception):
+    """
+    Raised when another request created the same new patient (same
+    ``patientId``) between this sync's checks and its commit: the app retried
+    while its first attempt was still running. Retrying is right — the next
+    attempt merges into the record the first one created — so the API maps
+    this to a transient ``503 sync_in_progress``, never to a permanent ``409``.
+    """
+
+
+class IdentityMismatchError(Exception):
+    """
+    Raised when a sync resolves to an existing patient through the patient device
+    UID alone (the payload's ``patientId`` is not that record's) and the
+    payload does not prove it is the same person. The UID is readable by any
+    NFC phone, so it is not enough to merge into — let alone to change the
+    guardians of — a child's record. Mapped to ``409 identity_mismatch``.
+    """
+
+
+class DeviceRetiredError(Exception):
+    """
+    Raised when a NEW patient would be registered on a patient device UID the
+    server already retired (lost, damaged or replaced). Mapped to
+    ``409 device_retired``.
+    """
+
+
+class InvalidPatientDataError(Exception):
+    """
+    Raised when the database rejects a value the schema let through — a string
+    longer than its column, for example. It is the client's data that is wrong,
+    so the API layer maps this to a ``422`` rather than a ``500`` that the app
+    would retry forever.
     """
 
 
@@ -40,8 +82,8 @@ class DuplicateIdentityError(Exception):
     document (type + number) that is already registered under another
     ``device_uid``.
 
-    ``device_uid`` only catches a bracelet being reused. A child who lost their
-    bracelet and is registered from scratch in the next clinic arrives with a
+    ``device_uid`` only catches a patient device being reused. A child who lost their
+    patient device and is registered from scratch in the next clinic arrives with a
     new tag *and* a new mobile-generated ``patientId``, so nothing collides and
     the same person silently ends up with two records and a split clinical
     history. The API layer maps this to a ``409 Conflict``, so the app keeps the
@@ -52,6 +94,87 @@ class DuplicateIdentityError(Exception):
 # ---------------------------------------------------------------------------
 # Background data hash computation
 # ---------------------------------------------------------------------------
+
+#: patientInfo fields stored and returned to the app but absent from the RDA.
+_NOT_IN_RDA_PACIENTE = frozenset({"ethnicCommunity", "isBloodTypeCertified", "muac"})
+
+
+_DEVICE_UID_INDEX = "ix_patients_device_uid"
+_FRONTEND_ID_CONSTRAINT = "uq_patient_frontend_id_org"
+
+
+def _raise_for_new_patient_conflict(
+    db: Session, exc: IntegrityError, patient_in: PatientFullRecord
+) -> None:
+    """
+    Name what made the insert of a new patient fail (the session is rolled back).
+
+    The checks before the insert passed, so another request committed in
+    between. If it created this very patient (same ``patientId``), it is the
+    app's own retry racing its first attempt: retrying is right. A patient device
+    taken by a different patient is the usual conflict. Anything else is not a
+    conflict the client can resolve and propagates as a server error.
+    """
+    on_device_uid = violates(exc, _DEVICE_UID_INDEX, "patients.device_uid")
+    on_patient_id = violates(
+        exc, _FRONTEND_ID_CONSTRAINT, "patients.frontend_patient_id, patients.organization_id"
+    )
+    if not (on_device_uid or on_patient_id):
+        raise exc
+    same_sync = (
+        db.query(Patient.id).filter(Patient.frontend_patient_id == patient_in.patientId).first()
+        is not None
+    )
+    if same_sync:
+        raise ConcurrentSyncError(
+            "This patient was created by another request a moment ago; retry."
+        ) from exc
+    raise DeviceUidConflictError(
+        "A patient is already registered with this device tag."
+    ) from exc
+
+
+def mirror_columns(record: dict) -> dict:
+    """
+    The relational copies of fields held in the JSON record.
+
+    Statistics group by ``nationality_code`` and ``/search`` confirms identity
+    with the guardian names, so these columns must follow the stored record on
+    every write: they were set only at creation, and a corrected nationality or
+    a removed second guardian lived on in reports and in identity checks.
+    Nationality is kept as alpha-3 so 'VE', 'VEN' and '862' count as one country.
+    """
+    info = record.get("patientInfo") or {}
+    guardian = record.get("guardianInfo") or {}
+    guardian2 = record.get("guardian2Info") or {}
+    return {
+        "nationality_code": to_alpha3(info.get("nationalityCode")) or UNKNOWN_NATIONALITY_CODE,
+        "blood_type": info.get("bloodType"),
+        "guardian_name": guardian.get("name"),
+        "guardian_phone": guardian.get("phone"),
+        "guardian2_name": guardian2.get("name"),
+        "guardian2_phone": guardian2.get("phone"),
+    }
+
+
+def _guardian_for_hash(guardian):
+    """
+    The guardian as the hash sees it. Fields added later must not change the
+    hash of a record that does not use them, or every patient's RDA-Paciente
+    would be resent once:
+
+    - the consent's policyVersion is not in the RDA, so it is always left out;
+    - relationshipOther is (Patient.contact), so it counts only when set.
+    """
+    if not isinstance(guardian, dict):
+        return guardian
+    if guardian.get("relationshipOther") is None:
+        guardian = {k: v for k, v in guardian.items() if k != "relationshipOther"}
+    if isinstance(guardian.get("consent"), dict):
+        consent = {k: v for k, v in guardian["consent"].items() if k != "policyVersion"}
+        guardian = {**guardian, "consent": consent}
+    return guardian
+
 
 def compute_background_hash(record: dict) -> str:
     """
@@ -73,10 +196,16 @@ def compute_background_hash(record: dict) -> str:
     referenced a non-existent top-level "medications" key, which always resolved
     to None and added nothing to the hash.)
     """
+    patient_info = record.get("patientInfo")
+    if isinstance(patient_info, dict):
+        # Not part of the RDA-Paciente bundle. Leaving it out also keeps every
+        # stored hash valid now that the field exists, so adding it did not
+        # resend an RDA-Paciente for every patient.
+        patient_info = {k: v for k, v in patient_info.items() if k not in _NOT_IN_RDA_PACIENTE}
     background_fields = {
-        "patientInfo": record.get("patientInfo"),
-        "guardianInfo": record.get("guardianInfo"),
-        "guardian2Info": record.get("guardian2Info"),
+        "patientInfo": patient_info,
+        "guardianInfo": _guardian_for_hash(record.get("guardianInfo")),
+        "guardian2Info": _guardian_for_hash(record.get("guardian2Info")),
         "backgroundHistory": record.get("backgroundHistory"),
         "allergies": record.get("allergies"),
     }
@@ -106,7 +235,7 @@ def get_retired_device_uid(
     """
     Return the most recent retirement record for a ``device_uid``, or None.
 
-    Used so a scan of a bracelet that was retired (lost/damaged/replaced) can be
+    Used so a scan of a patient device that was retired (lost/damaged/replaced) can be
     answered distinctly — "this tag was retired and no longer belongs to HWB" —
     instead of as a generic 404 that looks like a blank or unknown chip.
     """
@@ -128,7 +257,7 @@ def _record_guardian_retirements(
     actor_user_id: Optional[str],
 ) -> None:
     """
-    Append retirement rows for any guardian card UID that is being replaced or
+    Append retirement rows for any guardian device UID that is being replaced or
     removed on this sync.
 
     Guardian UIDs live inside ``full_record_json`` (``guardianInfo.device_uid``
@@ -167,7 +296,7 @@ def _record_guardian_retirements(
                 )
             )
             logger.info(
-                "Guardian card retired for patient %s reason=%s",
+                "Guardian device retired for patient %s reason=%s",
                 safe_patient_ref(patient_id),
                 reason,
             )
@@ -180,7 +309,7 @@ def _ensure_device_uid_available(
     Guard the global uniqueness of ``device_uid`` before a write.
 
     Raises ``DeviceUidConflictError`` if the tag is already bound to a different
-    patient. On creation, any existing owner is a conflict. On bracelet
+    patient. On creation, any existing owner is a conflict. On patient device
     replacement, the tag's current owner may legitimately be the same patient,
     so ``exclude_patient_id`` is used to skip that self-match.
     """
@@ -189,7 +318,7 @@ def _ensure_device_uid_available(
         logger.warning(
             "Device tag already registered to another patient existing_ref=%s device=%s",
             safe_patient_ref(owner.id),
-            mask_id(device_uid),
+            pseudonym(device_uid),
         )
         raise DeviceUidConflictError(
             "A patient is already registered with this device tag."
@@ -250,6 +379,36 @@ def get_patient_by_document(
     )
 
 
+def _identity_lock_key(document_type: str, normalized_number: str) -> int:
+    """A signed 64-bit key for pg_advisory_xact_lock, the same in every instance."""
+    digest = hashlib.sha256(
+        f"hwb-identity|{document_type}|{normalized_number}".encode()
+    ).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+def _lock_identity(db: Session, document_type: str, document_number: Optional[str]) -> None:
+    """
+    Serialise registrations of the same identity document.
+
+    The duplicate check reads before it writes, and nothing in the schema stops
+    two copies (there is no unique index: existing data may hold duplicates).
+    Two simultaneous registrations of the same child from two devices both
+    passed the check and created two patients (backend audit 2026-11-04,
+    be-nov26-guardia-de-identidad-duplicada-sin-restriccion). The second one
+    now waits here until the first commits, then finds its row and gets the
+    409. The lock belongs to the transaction, so commit or rollback frees it.
+    SQLite (tests, local) runs one writer at a time and needs none.
+    """
+    normalized = normalize_document_number(document_number)
+    if not normalized or db.get_bind().dialect.name != "postgresql":
+        return
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(:key)"),
+        {"key": _identity_lock_key(document_type, normalized)},
+    )
+
+
 def _ensure_identity_available(
     db: Session,
     document_type: Optional[str],
@@ -257,7 +416,7 @@ def _ensure_identity_available(
     exclude_patient_id: Optional[str] = None,
 ) -> None:
     """
-    Guard against registering the same person twice under different bracelets.
+    Guard against registering the same person twice under different patient devices.
 
     Raises ``DuplicateIdentityError`` if the identity document (type + number)
     already belongs to another patient record. Only the creation path needs
@@ -271,13 +430,14 @@ def _ensure_identity_available(
     """
     if not document_type or document_type in UNIDENTIFIED_DOCUMENT_TYPES:
         return
+    _lock_identity(db, document_type, document_number)
     owner = get_patient_by_document(db, document_type, document_number)
     if owner is not None and owner.id != exclude_patient_id:
         logger.warning(
             "Identity document already registered existing_ref=%s type=%s doc=%s",
             safe_patient_ref(owner.id),
             document_type,
-            mask_id(document_number or ""),
+            pseudonym(document_number or ""),
         )
         raise DuplicateIdentityError(
             "A patient is already registered with this identity document."
@@ -358,17 +518,32 @@ def find_patient_strict(
       - guardian_name:   if provided, partial match against either guardian
 
     Returns None if zero or more than one patient matches (ambiguous = denied).
+    A number made only of separators ("---") never matches: it normalizes to
+    an empty string, which would otherwise find every patient stored without a
+    document number.
     """
+    normalized_document = normalize_document_number(document_number)
+    if not normalized_document:
+        return None
     candidates = (
         db.query(Patient)
         .filter(
-            _normalized_document_column(Patient.document_number)
-            == normalize_document_number(document_number),
+            _normalized_document_column(Patient.document_number) == normalized_document,
             Patient.birth_date == birth_date,
         )
-        .limit(_CANDIDATE_LIMIT)
+        # One more than the cap, so a set the cap would cut is seen as such:
+        # without an order, which ten rows came back depended on the query
+        # plan, and the one that made the lookup ambiguous could be left out.
+        .limit(_CANDIDATE_LIMIT + 1)
         .all()
     )
+    if len(candidates) > _CANDIDATE_LIMIT:
+        logger.warning(
+            "Ambiguous patient lookup doc=%s — more than %d candidates, access denied",
+            pseudonym(document_number),
+            _CANDIDATE_LIMIT,
+        )
+        return None
 
     results = [
         patient
@@ -382,7 +557,7 @@ def find_patient_strict(
     if len(results) > 1:
         logger.warning(
             "Ambiguous patient lookup doc=%s — %d matches, access denied",
-            mask_id(document_number),
+            pseudonym(document_number),
             len(results),
         )
 
@@ -394,7 +569,11 @@ def find_patient_strict(
 # ---------------------------------------------------------------------------
 
 def _find_patient_for_sync(
-    db: Session, frontend_patient_id: str, device_uid: Optional[str]
+    db: Session,
+    frontend_patient_id: str,
+    device_uid: Optional[str],
+    *,
+    lock: bool = False,
 ) -> Optional[Patient]:
     """
     Resolve the single global patient record a sync should merge into.
@@ -404,54 +583,420 @@ def _find_patient_for_sync(
     Resolution order:
 
       1. ``frontend_patient_id`` — this device's own prior record. Covers
-         re-syncs and bracelet replacement (where the incoming ``device_uid``
+         re-syncs and device replacement (where the incoming ``device_uid``
          is new), so the existing record is updated in place rather than
          duplicated, and a device pointing its own patient at a tag owned by
          someone else is handled downstream by the replacement guard.
       2. ``device_uid`` — the hardware tag. A different organization scanning
-         the same child's bracelet resolves to the existing record and merges
+         the same child's device resolves to the existing record and merges
          into it (an identity guard in ``create_or_update_patient`` refuses the
          merge if the tag presents a different identity document).
 
     Returns None only when neither signal matches — a genuinely new patient.
+
+    ``lock=True`` takes a row lock (``SELECT … FOR UPDATE``) held until the
+    caller commits, so two syncs of the same patient are serialised: the second
+    one merges on top of the first instead of overwriting it with a merge of
+    the same stale read (a lost update that dropped a confirmed visit).
     """
-    existing = (
-        db.query(Patient)
-        .filter(Patient.frontend_patient_id == frontend_patient_id)
-        .first()
-    )
+    query = db.query(Patient)
+    if lock:
+        query = query.with_for_update()
+    existing = query.filter(Patient.frontend_patient_id == frontend_patient_id).first()
     if existing is not None:
         return existing
     if device_uid:
-        return get_patient_by_device_uid(db, device_uid)
+        return query.filter(Patient.device_uid == device_uid).first()
     return None
 
 
-def get_existing_history_count(
-    db: Session, frontend_patient_id: str, device_uid: Optional[str]
-) -> Optional[int]:
+def _retired_uids(db: Session, uids: set[str]) -> set[str]:
+    """The subset of ``uids`` present in the retirement ledger."""
+    uids = {uid for uid in uids if uid}
+    if not uids:
+        return set()
+    rows = (
+        db.query(RetiredDeviceUid.device_uid)
+        .filter(RetiredDeviceUid.device_uid.in_(uids))
+        .distinct()
+        .all()
+    )
+    return {row[0] for row in rows}
+
+
+def _guardians_differ(stored_record: Optional[dict], patient_in: PatientFullRecord) -> bool:
+    """Whether the payload names other guardians, or other devices, than stored."""
+    def identity(guardian) -> tuple:
+        if not guardian:
+            return (None, None, None)
+        return (
+            normalize_text(guardian.get("name") or ""),
+            (guardian.get("device_uid") or "").strip(),
+            normalize_document_number(guardian.get("documentNumber")),
+        )
+
+    stored = stored_record or {}
+    incoming = patient_in.model_dump(mode="json", include={"guardianInfo", "guardian2Info"})
+    return any(
+        identity(stored.get(slot)) != identity(incoming.get(slot))
+        for slot in ("guardianInfo", "guardian2Info")
+    )
+
+
+#: What a stale payload is kept from changing (see merge_patient_records): the
+#: patient device, the guardians and the declarative lists.
+_STALE_PROTECTED_KEYS = (
+    "device_uid", "guardianInfo", "guardian2Info", "allergies", "backgroundHistory",
+)
+
+
+def _stale_rule_changes_nothing(stored_record: dict, incoming_record: dict) -> bool:
     """
-    Return the number of medicalHistory entries already stored for the global
-    patient this sync would target, or None if the patient does not exist yet.
+    Whether the payload says the same as the stored record about everything
+    the stale merge protects.
 
-    Uses the same identity resolution as the sync upsert (see
-    ``_find_patient_for_sync``) so the nurse-restriction check counts against
-    the same record the write will target — including a record first registered
-    by a different organization.
+    Then the old base loses nothing: merged conservatively or not, the result
+    is the same. It is what a retry looks like when its first attempt was
+    saved but the answer never reached the device (a client timeout).
+    """
+    return all(
+        stored_record.get(key) == incoming_record.get(key) for key in _STALE_PROTECTED_KEYS
+    )
 
-    This is a lightweight lookup used to enforce role-based restrictions
-    before any expensive processing (e.g. LLM diagnosis extraction) runs.
+
+#: The parts of patientInfo a copy based on an older recordVersion must not
+#: take back (RULE 1c in create_or_update_patient). Fields that go together (a
+#: value and what qualifies it) form one group, versioned and kept as one. The
+#: identity fields are not here: RULE 1 never lets a sync change them.
+PATIENT_INFO_GROUPS: dict[str, tuple[str, ...]] = {
+    "weight": ("weight",),
+    "height": ("height",),
+    "muac": ("muac",),
+    "bloodType": ("bloodType", "isBloodTypeCertified"),
+    "address": ("address",),
+    "nationality": ("nationalityCode", "nationalityName"),
+    "ethnicity": ("ethnicity", "ethnicCommunity"),
+    "disabilityCategory": ("disabilityCategory",),
+    "genderIdentity": ("genderIdentity",),
+}
+
+
+def _info_value(info: dict, field: str) -> Any:
+    # Records stored before the flag existed lack it; they mean false.
+    if field == "isBloodTypeCertified":
+        return info.get(field) is True
+    return info.get(field)
+
+
+def _group_differs(group: str, a: dict, b: dict) -> bool:
+    return any(
+        _info_value(a, field) != _info_value(b, field) for field in PATIENT_INFO_GROUPS[group]
+    )
+
+
+def _keep_newer_patient_info(
+    stored_info: dict, incoming_info: dict, versions: dict, base_version: int
+) -> list[str]:
+    """
+    Put back, in ``incoming_info``, every group the server changed after
+    ``base_version`` and the copy says otherwise about; return those groups.
+
+    The copy was made before that change, so its value is the one the server
+    replaced: taking it would undo a newer weight or arm circumference recorded
+    by another device (backend audit 2026-11-30,
+    x-30nov26-copia-antigua-revierte-signos-vitales). A group the server has not
+    changed since the base is the device's to change. When both changed it, the
+    server's value stays and the app is told (decided 2026-12-02).
+
+    A group without a version (records stored before 2026-12) counts as
+    unchanged since version 0.
+    """
+    kept = []
+    for group, fields in PATIENT_INFO_GROUPS.items():
+        if versions.get(group, 0) <= base_version:
+            continue
+        if not _group_differs(group, stored_info, incoming_info):
+            continue
+        for field in fields:
+            incoming_info[field] = stored_info.get(field)
+        kept.append(group)
+    return kept
+
+
+def _patient_info_versions(
+    stored_info: dict, saved_info: dict, versions: Optional[dict], new_version: int
+) -> dict:
+    """The versions after a save: each group that changed gets ``new_version``."""
+    updated = dict(versions or {})
+    for group in PATIENT_INFO_GROUPS:
+        if _group_differs(group, stored_info, saved_info):
+            updated[group] = new_version
+    return updated
+
+
+#: The identity fields a sync never changes on a stored patient (RULE 1 in
+#: create_or_update_patient), compared as identity is matched elsewhere.
+_IDENTITY_TEXT_FIELDS = ("firstName", "secondName", "firstLastName", "secondLastName")
+
+
+def _identity_edits(stored_info: dict, incoming_info: dict) -> list[str]:
+    """
+    The identity fields where the payload says something else than the stored
+    record, which the sync will not apply.
+
+    A field the payload leaves empty is not an edit: a copy rebuilt from a
+    device may lack the second names. Names compare without accents, case or
+    extra spaces, the document number without separators. A field the stored
+    record lacks (written by an older version) takes the payload's value, so it
+    is not reported either, except the second names, which RULE 1 always keeps.
+    """
+    edits = []
+    for field in _IDENTITY_TEXT_FIELDS:
+        incoming = normalize_text(incoming_info.get(field))
+        if not incoming:
+            continue
+        if field not in ("secondName", "secondLastName") and field not in stored_info:
+            continue
+        if incoming != normalize_text(stored_info.get(field)):
+            edits.append(field)
+    for field in ("dob", "biologicalSex"):
+        value = incoming_info.get(field)
+        if value and field in stored_info and str(value) != str(stored_info.get(field)):
+            edits.append(field)
+    stored_id = stored_info.get("identification")
+    incoming_id = incoming_info.get("identification") or {}
+    if isinstance(stored_id, dict) and (
+        incoming_id.get("documentType") != stored_id.get("documentType")
+        or normalize_document_number(incoming_id.get("documentNumber"))
+        != normalize_document_number(stored_id.get("documentNumber"))
+    ):
+        edits.append("identification")
+    return edits
+
+
+def _blood_type_certified(stored_info: dict) -> bool:
+    """Whether the stored record holds a certified blood type."""
+    return stored_info.get("isBloodTypeCertified") is True and bool(
+        (stored_info.get("bloodType") or "").strip()
+    )
+
+
+def _blood_type_edit(stored_info: dict, incoming: PatientInfo) -> bool:
+    """
+    Whether the payload tries to change a certified blood type: another value,
+    or isBloodTypeCertified sent as false. An empty blood type is not an edit
+    (a copy rebuilt from a device may lack it), and neither is a payload that
+    leaves the flag out (app builds from before the field).
+    """
+    incoming_blood = (incoming.bloodType or "").strip().upper()
+    if incoming_blood and incoming_blood != (stored_info.get("bloodType") or "").strip().upper():
+        return True
+    return "isBloodTypeCertified" in incoming.model_fields_set and not incoming.isBloodTypeCertified
+
+
+def _same_person(existing: Patient, patient_in: PatientFullRecord) -> bool:
+    """
+    Whether a payload that reached ``existing`` through its patient device UID is the
+    same child.
+
+    If the stored patient has a real identity document, the payload must carry
+    the same number — an empty one no longer passes (it used to, which let
+    anyone who read the patient device UID take over the record). Only when the
+    stored patient has no real document (none, or a placeholder type such as
+    AS/MS/SI whose numbers are local) does it fall back to birth date plus given
+    name and first surname.
+    """
+    identification = patient_in.patientInfo.identification
+    existing_doc = normalize_document_number(existing.document_number)
+    if existing_doc and (existing.document_type or "") not in UNIDENTIFIED_DOCUMENT_TYPES:
+        return normalize_document_number(identification.documentNumber) == existing_doc
+    info = patient_in.patientInfo
+    return (
+        existing.birth_date == info.dob
+        and normalize_text(existing.first_name or "") == normalize_text(info.firstName)
+        and normalize_text(existing.last_name or "") == normalize_text(info.firstLastName)
+    )
+
+
+#: ``create_or_update_patient`` without ``expected_patient_id``: no check.
+_ANY_PATIENT = object()
+
+
+def _recorded_by(org_id: Optional[str], actor_user_id: Optional[str]) -> Optional[dict]:
+    """Who recorded the items this sync adds, for the merge to stamp."""
+    if not actor_user_id:
+        return None
+    return {
+        "recordedByOrganizationId": org_id,
+        "recordedByUserId": actor_user_id,
+        "recordedAt": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def get_stored_record_for_sync(
+    db: Session, frontend_patient_id: str, device_uid: Optional[str]
+) -> tuple[Optional[str], Optional[dict]]:
+    """
+    Return the id of the patient a sync would merge into and a copy of its
+    stored record, or ``(None, None)`` if the patient does not exist yet.
+
+    Uses the same identity resolution as the upsert (``_find_patient_for_sync``)
+    so the checks that run before any expensive work — which visits are new,
+    whether a nurse is adding clinical history, which background items are
+    already coded — look at the same record the write will target, including
+    one first registered by a different organization. The id goes to
+    ``create_or_update_patient`` as ``expected_patient_id``: this read takes no
+    lock, and the write must not land on another patient than the one checked.
     """
     existing = _find_patient_for_sync(db, frontend_patient_id, device_uid)
     if not existing:
+        return None, None
+    return existing.id, copy.deepcopy(existing.full_record_json or {})
+
+
+def check_sync_admissible(db: Session, patient_in: PatientFullRecord) -> None:
+    """
+    Refuse, before any LLM call, a payload the write is certain to refuse.
+
+    The guards live in ``create_or_update_patient``, which runs after the LLM
+    has coded the new visits: a payload refused there had already sent its
+    clinical notes to the model for a record that is never kept (backend audit
+    2026-11-30, be-30nov26-notas-al-llm-antes-de-las-guardas, PoC-3). This
+    repeats the guards that need nothing the LLM produces, raising the same
+    errors.
+
+    Read only and without locks, so it is a pre-check, not the decision: the
+    write repeats every guard under its locks. It refuses only what the write
+    would refuse with the same data; where the outcome depends on whether the
+    copy is stale, it lets the payload through.
+    """
+    existing = _find_patient_for_sync(db, patient_in.patientId, patient_in.device_uid)
+    if existing is None:
+        _ensure_device_uid_available(db, patient_in.device_uid)
+        if _retired_uids(db, {patient_in.device_uid}):
+            raise DeviceRetiredError("This device tag was retired.")
+        identification = patient_in.patientInfo.identification
+        document_type = identification.documentType.value
+        if document_type not in UNIDENTIFIED_DOCUMENT_TYPES and get_patient_by_document(
+            db, document_type, identification.documentNumber
+        ) is not None:
+            raise DuplicateIdentityError(
+                "A patient is already registered with this identity document."
+            )
+        return
+
+    if existing.frontend_patient_id != patient_in.patientId and not _same_person(
+        existing, patient_in
+    ):
+        raise IdentityMismatchError(
+            "This device tag is registered to a patient with a different identity."
+        )
+
+    # A new patient device for this record, when the copy cannot be stale (a
+    # stale copy keeps the stored device, and the write does not check it).
+    current_version = existing.record_version or 1
+    if (
+        patient_in.device_uid
+        and patient_in.device_uid != existing.device_uid
+        and (patient_in.baseVersion is None or patient_in.baseVersion >= current_version)
+        and not _retired_uids(db, _payload_device_uids(patient_in))
+    ):
+        _ensure_device_uid_available(db, patient_in.device_uid, exclude_patient_id=existing.id)
+
+
+def _payload_device_uids(patient_in: PatientFullRecord) -> set[str]:
+    """Every patient and guardian device UID the payload carries."""
+    guardian2 = patient_in.guardian2Info
+    return {
+        (patient_in.device_uid or "").strip(),
+        (patient_in.guardianInfo.device_uid or "").strip(),
+        ((guardian2.device_uid if guardian2 else None) or "").strip(),
+    } - {""}
+
+
+def _as_utc(value: datetime) -> datetime:
+    # SQLite gives back naive datetimes; PostgreSQL keeps the zone.
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def claim_fhir_delivery(
+    db: Session,
+    patient_id: str,
+    now: Optional[datetime] = None,
+) -> Optional[tuple[list[str], Optional[str], bool]]:
+    """
+    Take the right to send this patient's RDA bundles, or None if another
+    /sync holds it.
+
+    Two overlapping /sync requests for the same patient used to read the same
+    delivered encounters and both send the new RDA-Consulta (backend audit
+    2026-11-04, be-nov26-reintento-duplica-rda-en-fhir). The claim is taken
+    under the row lock and returns the delivery state read under that lock,
+    so the bundles are decided after any delivery the other request recorded.
+    It expires after FHIR_DELIVERY_CLAIM_SECONDS, so a request that dies while
+    sending does not hold it.
+
+    Returns (synced_encounter_ids, background_data_hash, rda_paciente_sent).
+    """
+    now = now or datetime.now(timezone.utc)
+    patient = db.query(Patient).filter(Patient.id == patient_id).with_for_update().one()
+    held_until = patient.fhir_delivery_claimed_until
+    if held_until is not None and _as_utc(held_until) > now:
+        db.rollback()
         return None
-    return len((existing.full_record_json or {}).get("medicalHistory", []) or [])
+    patient.fhir_delivery_claimed_until = now + timedelta(
+        seconds=settings.FHIR_DELIVERY_CLAIM_SECONDS
+    )
+    state = (
+        list(patient.synced_encounter_ids or []),
+        patient.background_data_hash,
+        bool(patient.rda_paciente_sent),
+    )
+    db.commit()
+    return state
+
+
+def record_fhir_delivery(
+    db: Session,
+    patient_id: str,
+    accepted_encounter_ids: list[str],
+    sent_background_hash: Optional[str],
+    release_claim: bool = False,
+) -> None:
+    """
+    Record what the FHIR Store accepted, bundle by bundle.
+
+    Only accepted bundles are recorded, each on its own: a failed RDA-Paciente
+    leaves the hash untouched so the next sync re-sends it, and a failed
+    RDA-Consulta does not force the ones that were accepted to be sent (and
+    stored) again. The row is re-read under a lock and the ids are united with
+    what is stored, so a concurrent sync's deliveries are not overwritten.
+
+    ``release_claim`` gives back the claim taken by claim_fhir_delivery, in the
+    same transaction, so the next /sync sees what this one delivered.
+    """
+    if not accepted_encounter_ids and sent_background_hash is None and not release_claim:
+        return
+    patient = db.query(Patient).filter(Patient.id == patient_id).with_for_update().one()
+    if release_claim:
+        patient.fhir_delivery_claimed_until = None
+    if accepted_encounter_ids:
+        patient.synced_encounter_ids = sorted(
+            set(patient.synced_encounter_ids or []) | set(accepted_encounter_ids)
+        )
+    if sent_background_hash is not None:
+        patient.rda_paciente_sent = True
+        patient.background_data_hash = sent_background_hash
+    db.commit()
+
 
 def create_or_update_patient(
     db: Session,
     patient_in: PatientFullRecord,
     org_id: str,
     actor_user_id: Optional[str] = None,
+    conflicts: Optional[list[str]] = None,
+    expected_patient_id: Any = _ANY_PATIENT,
 ) -> tuple["Patient", list[str], str, bool]:
     """
     Persists patient data into the local PostgreSQL database.
@@ -462,98 +1007,254 @@ def create_or_update_patient(
         The caller uses synced_encounter_ids to determine which visits
         are new, and old_bg_hash to decide whether the
         RDA-Paciente bundle needs regeneration.
+
+    ``conflicts``, when given, receives a code for every part of the payload
+    that was deliberately not applied (see ``PatientSyncResponse.conflicts``).
+
+    ``expected_patient_id``: the patient (or ``None`` for a new one) that
+    ``get_stored_record_for_sync`` resolved when the caller checked the
+    payload. If the locked lookup here resolves another one, a concurrent sync
+    changed which record this payload belongs to after those checks (security
+    review F4): raises ``ConcurrentSyncError`` so the app retries and the
+    checks run again against the right record.
     """
+    if conflicts is None:
+        conflicts = []
 
     # Resolve the single global patient this sync belongs to. Patients are
     # shared across organizations, so identity is the mobile-generated
     # frontend_patient_id first (this device's own record) and the hardware
     # tag (device_uid) second — a second organization scanning the same
-    # bracelet merges into the existing record instead of colliding on the
+    # patient device merges into the existing record instead of colliding on the
     # unique device_uid.
     existing_patient = _find_patient_for_sync(
-        db, patient_in.patientId, patient_in.device_uid
+        db, patient_in.patientId, patient_in.device_uid, lock=True
     )
+    if expected_patient_id is not _ANY_PATIENT:
+        resolved_id = existing_patient.id if existing_patient is not None else None
+        if resolved_id != expected_patient_id:
+            logger.warning(
+                "Sync target changed between the checks and the write expected=%s resolved=%s",
+                safe_patient_ref(expected_patient_id) if expected_patient_id else "new",
+                safe_patient_ref(resolved_id) if resolved_id else "new",
+            )
+            raise ConcurrentSyncError(
+                "Another sync changed which patient this payload resolves to."
+            )
 
-    # Cross-organization merge guard. When the match came from the hardware
-    # tag rather than this device's own record (frontend_patient_id differs),
-    # the tag identifies a patient first registered elsewhere. Confirm it is
-    # the same child before merging: a tag presenting a different identity
-    # document is refused rather than silently merged into the wrong record.
-    if (
+    # Merge-by-tag guard. When the match came from the hardware tag rather than
+    # this device's own record (frontend_patient_id differs), the payload was
+    # built from scratch for a patient device that already belongs to someone. The
+    # UID alone is public, so the payload must prove it is the same child —
+    # an empty document no longer passes — and even then it may add clinical
+    # data but not replace the guardians or their devices (the guardian device is
+    # the second factor for reading a minor's record).
+    resolved_by_tag = (
         existing_patient is not None
         and existing_patient.frontend_patient_id != patient_in.patientId
-    ):
-        incoming_doc = normalize_document_number(
-            patient_in.patientInfo.identification.documentNumber
-        )
-        existing_doc = normalize_document_number(existing_patient.document_number)
-        if existing_doc and incoming_doc and existing_doc != incoming_doc:
+    )
+    if existing_patient is not None and resolved_by_tag:
+        if not _same_person(existing_patient, patient_in):
             logger.warning(
                 "Sync tag identity mismatch existing_ref=%s device=%s",
                 safe_patient_ref(existing_patient.id),
-                mask_id(patient_in.device_uid or ""),
+                pseudonym(patient_in.device_uid or ""),
             )
-            raise DeviceUidConflictError(
-                "This device tag is registered to a patient with a "
-                "different identity document."
+            raise IdentityMismatchError(
+                "This device tag is registered to a patient with a different identity."
             )
+        if _guardians_differ(existing_patient.full_record_json, patient_in):
+            conflicts.append("guardians_not_changed_by_tag_resolved_sync")
 
     # Serialize the full JSON once to ensure consistency
     new_record_dump = patient_in.model_dump(mode="json")
 
-    # retiredDeviceReason is a transport-only signal for bracelet re-labeling;
+    # retiredDeviceReason is a transport-only signal for patient device re-labeling;
     # it must never be persisted into the authoritative clinical record or
     # echoed back on /scan. Drop it before hashing, merging or storing.
     new_record_dump.pop("retiredDeviceReason", None)
+    # Same for the version fields: the version lives in patients.record_version
+    # and is added to /scan and /search responses, never stored in the JSON.
+    new_record_dump.pop("baseVersion", None)
+    new_record_dump.pop("recordVersion", None)
 
     # Compute the new background hash
     new_bg_hash = compute_background_hash(new_record_dump)
 
     if existing_patient:
         logger.info("Updating existing patient: %s", safe_patient_ref(existing_patient.id))
-        old_record_dump = existing_patient.full_record_json
+        # A row written without its JSON is treated as an empty record.
+        old_record_dump = existing_patient.full_record_json or {}
+
+        # A payload that still carries a patient device or guardian device the server
+        # has already retired is, by construction, older than the stored
+        # record: an offline copy from before a replacement. Applying it
+        # "last write wins" re-activated the lost patient device and erased what was
+        # recorded since (an allergy, the new guardian device). Keep the stored
+        # identifiers and guardians, unite the declarative lists, and still
+        # take the new visits / vaccinations it brings.
+        incoming_guardian_uids = {
+            (patient_in.guardianInfo.device_uid or "").strip(),
+            ((patient_in.guardian2Info.device_uid if patient_in.guardian2Info else None) or "").strip(),
+        }
+        stored_guardian_uids = {
+            ((old_record_dump.get("guardianInfo") or {}).get("device_uid") or "").strip(),
+            ((old_record_dump.get("guardian2Info") or {}).get("device_uid") or "").strip(),
+        }
+        changed_uids = incoming_guardian_uids - stored_guardian_uids
+        if patient_in.device_uid != existing_patient.device_uid:
+            changed_uids.add(patient_in.device_uid)
+        stale = bool(_retired_uids(db, changed_uids))
+        if stale:
+            logger.warning(
+                "Stale sync payload (carries a retired device UID) patient=%s",
+                safe_patient_ref(existing_patient.id),
+            )
+            conflicts.append("stale_payload_retired_device_uid")
+
+        # The general case: the device says which version its copy is based on.
+        # Without baseVersion, see keep_server_lists below.
+        current_version = existing_patient.record_version or 1
+        if (
+            patient_in.baseVersion is not None
+            and patient_in.baseVersion < current_version
+            and not _stale_rule_changes_nothing(old_record_dump, new_record_dump)
+        ):
+            logger.warning(
+                "Stale sync payload (baseVersion %s < %s) patient=%s",
+                patient_in.baseVersion,
+                current_version,
+                safe_patient_ref(existing_patient.id),
+            )
+            stale = True
+            conflicts.append("stale_payload_base_version")
+
+        # Without baseVersion (apps before 2026-10-06, or a copy from a guardian
+        # device written before the record had a version) the server cannot
+        # tell an old copy from a fresh one. "Last write wins" let such a copy erase an
+        # allergy recorded since. It still adds what it brings, but what it
+        # would remove from the declarative lists stays, and the app is told.
+        keep_server_lists = (
+            not stale
+            and patient_in.baseVersion is None
+            and drops_declarative_items(old_record_dump, new_record_dump)
+        )
+        if keep_server_lists:
+            logger.warning(
+                "Sync without baseVersion would remove declarative items; kept patient=%s",
+                safe_patient_ref(existing_patient.id),
+            )
+            conflicts.append("missing_base_version")
         synced_encounter_ids = list(existing_patient.synced_encounter_ids or [])
         old_bg_hash = existing_patient.background_data_hash or ""
         rda_paciente_sent = existing_patient.rda_paciente_sent
 
         # RULE 1: PROTECT IMMUTABLE FIELDS (Name, DOB, document, sex)
-        new_record_dump["patientInfo"]["firstName"] = old_record_dump["patientInfo"]["firstName"]
-        new_record_dump["patientInfo"]["firstLastName"] = old_record_dump["patientInfo"]["firstLastName"]
-        new_record_dump["patientInfo"]["secondLastName"] = old_record_dump["patientInfo"].get("secondLastName")
-        new_record_dump["patientInfo"]["secondName"] = old_record_dump["patientInfo"].get("secondName")
-        new_record_dump["patientInfo"]["dob"] = old_record_dump["patientInfo"]["dob"]
-        new_record_dump["patientInfo"]["biologicalSex"] = old_record_dump["patientInfo"]["biologicalSex"]
-        # new_record_dump["patientInfo"]["bloodType"] = old_record_dump["patientInfo"].get("bloodType")
-        new_record_dump["patientInfo"]["identification"] = old_record_dump["patientInfo"]["identification"]
+        # A stored record that lacks one (written by an older version) takes
+        # the payload's instead of failing every sync of the patient with a
+        # KeyError, which the app retries forever.
+        old_info = old_record_dump.get("patientInfo") or {}
+        new_info = new_record_dump["patientInfo"]
+        # Say so instead of dropping a correction without a word. Field names
+        # only: the values are PHI.
+        identity_edits = _identity_edits(old_info, new_info)
+        if identity_edits:
+            logger.warning(
+                "Identity edit not applied patient=%s fields=%s",
+                safe_patient_ref(existing_patient.id),
+                ",".join(identity_edits),
+            )
+            conflicts.append("identity_edit_not_applied")
+        for field in ("firstName", "firstLastName", "dob", "biologicalSex", "identification"):
+            new_info[field] = old_info.get(field, new_info[field])
+        new_info["secondLastName"] = old_info.get("secondLastName")
+        new_info["secondName"] = old_info.get("secondName")
 
-        # RULE 2: UPDATE ONLY ALLOWED FIELDS (guardian, address, vaccines)
-        existing_patient.guardian_name = patient_in.guardianInfo.name
-        existing_patient.guardian_phone = patient_in.guardianInfo.phone
+        # RULE 1b: A CERTIFIED BLOOD TYPE IS FINAL (decided 2026-11-17)
+        # Once an exam certified it, no sync changes it or withdraws the
+        # certification, whatever the copy (stale, without baseVersion, found
+        # by the patient device). It runs before the merge, which takes
+        # patientInfo from the payload.
+        if _blood_type_certified(old_info):
+            if _blood_type_edit(old_info, patient_in.patientInfo):
+                logger.warning(
+                    "Certified blood type edit not applied patient=%s",
+                    safe_patient_ref(existing_patient.id),
+                )
+                conflicts.append("blood_type_certified_not_changed")
+            new_info["bloodType"] = old_info.get("bloodType")
+            new_info["isBloodTypeCertified"] = True
 
-        # Persist guardian2 name to relational column for search if present
-        if patient_in.guardian2Info and patient_in.guardian2Info.name:
-            existing_patient.guardian2_name = patient_in.guardian2Info.name
+        # The arm circumference (muac) is newer than app builds still in use,
+        # which drop what they do not know: a payload without the field keeps
+        # the stored value instead of erasing it.
+        if "muac" not in patient_in.patientInfo.model_fields_set:
+            new_info["muac"] = old_info.get("muac")
 
-        # RULE 3: MERGE CLINICAL LISTS BY UUID
+        # RULE 1c: A COPY BASED ON AN OLDER VERSION DOES NOT UNDO NEWER PATIENT DATA
+        # The merge takes patientInfo from the payload. A part of it the server
+        # changed after the copy's base (another device measured the child
+        # since) keeps the server's value. Whether or not the lists above are
+        # treated as stale: an old copy that agrees on them still carries the
+        # old weight.
+        if patient_in.baseVersion is not None and patient_in.baseVersion < current_version:
+            kept_groups = _keep_newer_patient_info(
+                old_info,
+                new_info,
+                existing_patient.patient_info_versions or {},
+                patient_in.baseVersion,
+            )
+            if kept_groups:
+                logger.warning(
+                    "Older patientInfo not applied patient=%s groups=%s",
+                    safe_patient_ref(existing_patient.id),
+                    ",".join(kept_groups),
+                )
+                conflicts.extend(f"patient_info_kept:{group}" for group in kept_groups)
+
+        keep_guardians = stale or resolved_by_tag
+
+        # RULE 2: MERGE CLINICAL LISTS BY UUID
         # Prevents data loss when multiple devices sync different visits
         # or vaccinations for the same patient.
-        merged_record = merge_patient_records(old_record_dump, new_record_dump)
+        merged_record = merge_patient_records(
+            old_record_dump,
+            new_record_dump,
+            stale=stale,
+            keep_server_lists=keep_server_lists,
+            keep_server_guardians=keep_guardians,
+            conflicts=conflicts,
+            recorded_by=_recorded_by(org_id, actor_user_id),
+        )
         existing_patient.full_record_json = merged_record
-
-        # Update background hash
-        # Recompute hash on merged record since immutable fields were restored
-        existing_patient.background_data_hash = compute_background_hash(merged_record)
+        # RULE 3: THE RELATIONAL COPIES FOLLOW THE STORED RECORD
+        for column, value in mirror_columns(merged_record).items():
+            setattr(existing_patient, column, value)
+        existing_patient.record_version = current_version + 1
+        existing_patient.patient_info_versions = _patient_info_versions(
+            old_info,
+            merged_record.get("patientInfo") or {},
+            existing_patient.patient_info_versions,
+            current_version + 1,
+        )
+        # background_data_hash is NOT updated here: it records what the FHIR
+        # Store last ACCEPTED (see record_fhir_delivery). Updating it on save
+        # meant a failed RDA-Paciente upload was never retried.
 
         # Single retirement reason for this sync — applies to every device UID
-        # (patient bracelet and/or guardian cards) that changes in this call.
+        # (patient device and/or guardian devices) that changes in this call.
         retire_reason = (
             patient_in.retiredDeviceReason.value
             if patient_in.retiredDeviceReason is not None
             else "replaced"
         )
 
-        # BRACELET REPLACEMENT (Update device_uid)
-        if patient_in.device_uid and patient_in.device_uid != existing_patient.device_uid:
+        # PATIENT DEVICE REPLACEMENT (Update device_uid) — never from a stale payload
+        if (
+            not stale
+            and patient_in.device_uid
+            and patient_in.device_uid != existing_patient.device_uid
+        ):
             # Reject early if the new tag already belongs to another patient.
             _ensure_device_uid_available(
                 db, patient_in.device_uid, exclude_patient_id=existing_patient.id
@@ -579,36 +1280,47 @@ def create_or_update_patient(
             )
             existing_patient.device_uid = patient_in.device_uid
 
-        # GUARDIAN CARD REPLACEMENT — guardian UIDs live inside full_record_json,
+        # GUARDIAN DEVICE REPLACEMENT — guardian UIDs live inside full_record_json,
         # so their re-labeling is persisted by the merge above; here we only
         # record the retirement of any old guardian UID for the audit ledger.
-        _record_guardian_retirements(
-            db,
-            old_record=old_record_dump,
-            patient_in=patient_in,
-            patient_id=existing_patient.id,
-            reason=retire_reason,
-            actor_user_id=actor_user_id,
-        )
+        if not keep_guardians:
+            _record_guardian_retirements(
+                db,
+                old_record=old_record_dump,
+                patient_in=patient_in,
+                patient_id=existing_patient.id,
+                reason=retire_reason,
+                actor_user_id=actor_user_id,
+            )
 
         try:
             db.commit()
-        except IntegrityError:
-            # Safety net for the race between the pre-check above and this commit.
+        except IntegrityError as exc:
             db.rollback()
-            raise DeviceUidConflictError(
-                "A patient is already registered with this device tag."
-            )
+            # Safety net for the race between the patient device pre-check above and
+            # this commit. Any other integrity error is not a patient device conflict.
+            if violates(exc, _DEVICE_UID_INDEX, "patients.device_uid"):
+                raise DeviceUidConflictError(
+                    "A patient is already registered with this device tag."
+                ) from exc
+            raise
+        except DataError:
+            db.rollback()
+            raise InvalidPatientDataError("A value does not fit its database column.")
         db.refresh(existing_patient)
         return existing_patient, synced_encounter_ids, old_bg_hash, rda_paciente_sent
 
     else:
         # Reject early if this tag is already registered to any patient.
         _ensure_device_uid_available(db, patient_in.device_uid)
+        # ...or if it was retired: a lost or replaced patient device no longer
+        # belongs to HWB and must not identify a new child.
+        if _retired_uids(db, {patient_in.device_uid}):
+            raise DeviceRetiredError("This device tag was retired.")
 
         pi = patient_in.patientInfo
         # Reject just as early if this person is already on record under a
-        # different bracelet: a new tag plus a new frontend_patient_id collides
+        # different patient device: a new tag plus a new frontend_patient_id collides
         # on nothing, so without this the same child gets a second record and a
         # split clinical history.
         _ensure_identity_available(
@@ -631,12 +1343,7 @@ def create_or_update_patient(
             second_last_name=pi.secondLastName,
             birth_date=pi.dob,
             biological_sex=pi.biologicalSex.value,
-            blood_type=pi.bloodType,
-            nationality_code=pi.nationalityCode,
-            guardian_name=patient_in.guardianInfo.name,
-            guardian_phone=patient_in.guardianInfo.phone,
-            guardian2_name=patient_in.guardian2Info.name if patient_in.guardian2Info else None,
-            guardian2_phone=patient_in.guardian2Info.phone if patient_in.guardian2Info else None,
+            **mirror_columns(new_record_dump),
             full_record_json=new_record_dump,
             synced_encounter_ids=[],
             background_data_hash=new_bg_hash,
@@ -646,12 +1353,12 @@ def create_or_update_patient(
         db.add(db_patient)
         try:
             db.commit()
-        except IntegrityError:
-            # Safety net for the race between the pre-check above and this commit.
+        except IntegrityError as exc:
             db.rollback()
-            raise DeviceUidConflictError(
-                "A patient is already registered with this device tag."
-            )
+            _raise_for_new_patient_conflict(db, exc, patient_in)
+        except DataError:
+            db.rollback()
+            raise InvalidPatientDataError("A value does not fit its database column.")
         db.refresh(db_patient)
         # New patient: no synced encounters, empty hash, not sent
         return db_patient, [], "", False

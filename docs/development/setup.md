@@ -94,7 +94,7 @@ To avoid installing PostgreSQL directly on your host operating system and managi
 
 A fresh Docker database starts completely empty. You must create the schema and seed the initial data to test the API locally.
 
-1. **Create Database Tables:** Generates the relational schema based on the SQLAlchemy models.
+1. **Create Database Tables:** Applies the Alembic migrations (`alembic upgrade head`). The server also does this on startup, so this step is optional.
 
     ```bash
     uv run python scripts/create_tables.py
@@ -158,3 +158,35 @@ uv run pytest
 - **`Terminology file not found` warning at startup:**
     - Run `uv run python scripts/sync_terminology.py --local ...` with the CodeSystem JSONs, or download them from [vulcano.ihcecol.gov.co](https://vulcano.ihcecol.gov.co/).
     - If the catalog files are missing, the app still runs but LLM-generated ICD codes will not be validated (graceful degradation).
+
+## Changing the database schema
+
+The schema is versioned with Alembic (`migrations/versions/`). When you change a model in `app/db/models.py`:
+
+1. Generate a migration against a local database that is at the latest revision:
+
+    ```bash
+    uv run alembic upgrade head
+    uv run alembic revision --autogenerate -m "short description"
+    ```
+
+2. Review the generated file. Autogenerate does not detect everything (renames, data backfills), and a column added as `NOT NULL` to an existing table needs a `server_default` or a backfill.
+3. Commit it with the model change. CI runs `alembic check` and fails if the models and the migrations disagree.
+
+Deployed services apply new migrations themselves on startup.
+
+## Test suites
+
+* **No test reaches Google.** `tests/conftest.py` sets `FHIR_BACKEND=noop` and `LLM_BACKEND=noop` before the application is imported, whatever your `.env` says. It also refuses every request to a Google host (`*.googleapis.com` and the metadata server) through `requests` or `httpx`, and fails the test that tried it. A test that needs a real backend must mock its transport, as `tests/api/v1/test_fhir_idempotency.py` does. The guard exists because local runs with the GCP backends in `.env` sent synthetic bundles to the pilot's FHIR Store, authenticated with the machine's application-default credentials (`gcloud auth application-default login`), which are separate from the account `gcloud` itself uses.
+* **Unit and API tests** (`tests/api/`, SQLite in memory) and **contract tests** (`tests/contract/`, payloads shaped exactly as the mobile app serializes them) run with a plain `uv run pytest`. CI requires 100 % line coverage.
+* **PostgreSQL integration tests** (`tests/integration/`) run the real application — startup and migrations included — with real users and tokens against PostgreSQL. They are skipped unless `DATABASE_URL` points to PostgreSQL, and they **drop and recreate the schema**, so the database name must contain `test`:
+
+    ```bash
+    docker run -d --name hwb-test-db -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=hwb_test -p 5433:5432 postgres:15
+    DATABASE_URL=postgresql://postgres:postgres@localhost:5433/hwb_test \
+      SECRET_KEY=local_integration_secret_0123456789abcdef FHIR_BACKEND=noop LLM_BACKEND=noop \
+      uv run pytest tests/integration -m pg --no-cov
+    ```
+
+    CI runs them in the `Integration (PostgreSQL 15)` job.
+

@@ -22,6 +22,10 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install dependencies
-        run: uv sync
+        # mkdocs lives in the "docs" dependency group, outside the production image.
+        run: uv sync --group docs
+      - name: Generate the SBOM
+        # Published with the site at sbom/backend.cdx.json (docs/compliance/sbom.md).
+        run: scripts/generate_sbom.sh docs/sbom/backend.cdx.json
       - name: Deploy MkDocs
         run: uv run mkdocs gh-deploy --force

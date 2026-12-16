@@ -46,13 +46,28 @@ class Settings(BaseSettings):
     # Fallback for local development (standard TCP connection string)
     DATABASE_URL: Optional[str] = None
 
+    # Connections each instance may hold. Cloud Run --max-instances (in
+    # cloudbuild.yaml) times DB_POOL_SIZE + DB_MAX_OVERFLOW must stay below
+    # what Cloud SQL lets the application open; see
+    # docs/infrastructure/database.md § 1.1 before changing either side.
+    DB_POOL_SIZE: int = 2
+    DB_MAX_OVERFLOW: int = 3
+    # Seconds a request waits for a free connection before it fails.
+    DB_POOL_TIMEOUT: int = 10
+
     # --- INTEROPERABILITY BACKEND SELECTION ---
     # Controls which concrete implementation is used for the FHIR Store and LLM.
-    # Supported values for FHIR_BACKEND: "gcp", "noop"
+    # Supported values for FHIR_BACKEND: "gcp", "fhir_rest", "noop"
     # Supported values for LLM_BACKEND: "gemini", "noop"
     # This makes the application vendor-neutral and deployable outside GCP.
     FHIR_BACKEND: str = "gcp"
     LLM_BACKEND: str = "gemini"
+
+    # --- GENERIC FHIR R4 SERVER (only used when FHIR_BACKEND=fhir_rest) ---
+    # The server's FHIR base URL, e.g. http://hapi:8080/fhir (HAPI FHIR).
+    FHIR_SERVER_URL: Optional[str] = None
+    # Optional bearer token sent in the Authorization header. A secret.
+    FHIR_SERVER_TOKEN: Optional[str] = None
 
     # --- GOOGLE CLOUD PLATFORM (only used when FHIR_BACKEND=gcp or LLM_BACKEND=gemini) ---
     GCP_PROJECT_ID: Optional[str] = None
@@ -60,13 +75,47 @@ class Settings(BaseSettings):
     GCP_DATASET_ID: Optional[str] = None
     GCP_FHIR_STORE_ID: Optional[str] = None
     GOOGLE_APPLICATION_CREDENTIALS: Optional[str] = None
-    LLM_MODEL_NAME: str = "gemini-3-flash-preview"
+    # A GA model: preview models carry no SLA and can change or go away without
+    # notice. Retirement dates: docs/architecture/ai-integration.md.
+    LLM_MODEL_NAME: str = "gemini-3.8-flash"
+    # Vertex AI region that processes the clinical notes sent to the LLM: the
+    # FHIR Store's region, so the notes stay where the record is kept. "global"
+    # lets Google pick the region.
+    LLM_LOCATION: str = "us-central1"
+    # Budget of one /sync for LLM coding. Calls beyond it are not made: a new
+    # visit gets the R69 fallback, a background item stays uncoded and is coded
+    # by a later /sync. Without it one /sync with hundreds of uncoded items
+    # made hundreds of calls in a row (backend audit 2026-11-04).
+    LLM_MAX_CALLS_PER_SYNC: int = 20
+    LLM_SYNC_BUDGET_SECONDS: float = 45.0
+    LLM_MAX_CONCURRENT_CALLS: int = 4
+    # Upper bounds for the external calls made while serving /sync. Without
+    # them a hung Vertex or Healthcare API call held a worker thread (and a DB
+    # connection) forever.
+    LLM_TIMEOUT_SECONDS: float = 30.0
+    # Apply Alembic migrations when the service starts (app/db/migrations.py).
+    RUN_MIGRATIONS_ON_STARTUP: bool = True
+    FHIR_CONNECT_TIMEOUT_SECONDS: float = 5.0
+    FHIR_READ_TIMEOUT_SECONDS: float = 30.0
+    # How long one /sync keeps the right to send a patient's RDA bundles. Longer
+    # than any request can live (Cloud Run's request timeout is 300 s), plus a
+    # FHIR read timeout for a send still running when the request was cut.
+    FHIR_DELIVERY_CLAIM_SECONDS: int = 360
     
     # --- SECURITY ---
     SECRET_KEY: str
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60  # 1 hour
     REFRESH_TOKEN_EXPIRE_MINUTES: int = 10080  # 7 days
+    # A rotated refresh token presented again within this many seconds, while the
+    # token issued in its place is still unused, is a retry after a lost
+    # response, not theft: it gets a new pair instead of revoking every session.
+    # Default: as long as a refresh token lives. In the field the retry comes
+    # when the signal does, often many minutes later, and 120 s (the value until
+    # 2026-12) ended every session of the user and wiped the NFC keyring
+    # (backend audit 2026-11-30, x-30nov26-respuesta-de-refresh-perdida-cierra-
+    # todas-las-sesiones). Lower it to detect a copy sooner.
+    REFRESH_RETRY_GRACE_SECONDS: int = 7 * 24 * 60 * 60
     
     # --- NFC ---
     # Version 0 is reserved for this legacy single key. Tags written before key
@@ -84,6 +133,12 @@ class Settings(BaseSettings):
     # exactly as before, serving the ring straight from the environment, so no
     # existing deployment changes on upgrade.
     NFC_KEK: str = ""  # Hex-encoded 32-byte AES-256 key
+    # One-time permission to import NFC_MASTER_KEY as version 0 into an empty
+    # nfc_keys table. Without it an empty table refuses to start: after a
+    # restore from an old backup, or a table emptied by mistake, importing would
+    # make a version that may have been revoked current again. Set it for the
+    # first start with a KEK only, then remove it with NFC_MASTER_KEY.
+    NFC_BOOTSTRAP_IMPORT: bool = False
     # Fleet gate for automatic rotation. Rotating advances the current version,
     # and a device running a build that predates the keyring takes the current
     # key, ignores the ring, and loses the ability to read everything written
@@ -93,6 +148,17 @@ class Settings(BaseSettings):
     NFC_AUTO_ROTATE: bool = False
     # How old the current key may get before automatic rotation replaces it.
     NFC_ROTATION_PERIOD_DAYS: int = 90
+    # How long key-version sightings are kept. Each one says which staff member
+    # read which chip, and when; kept forever that is a movement trail. Long
+    # enough for patients who come back once a year or less to still count
+    # against retiring their chip's version. The usage report's window cannot
+    # be longer.
+    NFC_KEY_SIGHTING_RETENTION_DAYS: int = 730
+    # How long NFC write metrics are kept. Each says which staff member wrote
+    # a chip of which kind, and when (no chip, no patient); the payload-format
+    # decision they inform needs months of writes, not a history. A summary
+    # window longer than this finds nothing older.
+    NFC_WRITE_METRIC_RETENTION_DAYS: int = 365
 
     # --- REPORTING ---
     # Calendar dates and month boundaries in aggregated statistics are resolved
@@ -107,7 +173,17 @@ class Settings(BaseSettings):
     DEBUG: bool = False
     BACKEND_CORS_ORIGINS: str = ""
     RATE_LIMIT_LOGIN: str = "10/minute"
+    # Per account, in the database (shared by every instance): after this many
+    # failed sign-ins within the window, the account is paused for the base
+    # delay, doubling with each further failure up to the maximum.
+    LOGIN_FAILURES_BEFORE_DELAY: int = 5
+    LOGIN_FAILURE_WINDOW_SECONDS: int = 900
+    LOGIN_DELAY_BASE_SECONDS: int = 60
+    LOGIN_DELAY_MAX_SECONDS: int = 900
     RATE_LIMIT_PATIENT_SEARCH: str = "30/minute"
+    # Per signed-in user, on the two NFC telemetry uploads. The app sends one
+    # batch per sync; a refused batch stays pending on the device.
+    RATE_LIMIT_NFC_TELEMETRY: str = "60/minute"
     # Number of trusted reverse proxies that append to X-Forwarded-For.
     # The client IP is read from the entry these proxies added, never from
     # the client-controlled leftmost value. Set to match the deployment
@@ -170,7 +246,7 @@ class Settings(BaseSettings):
         A malformed key is not a local problem: it is served to every device,
         and a client that cannot parse it loses NFC entirely. Checking at
         startup turns a fleet-wide outage discovered when someone taps a
-        wristband into a deployment that refuses to boot.
+        patient device into a deployment that refuses to boot.
 
         Returns an empty list when the configuration is usable. A deployment
         with no NFC key at all is valid (NFC is simply unavailable).
@@ -227,4 +303,4 @@ class Settings(BaseSettings):
         case_sensitive=True
     )
 
-settings = Settings()  # type: ignore[call-arg]
+settings = Settings()

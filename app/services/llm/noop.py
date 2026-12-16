@@ -12,9 +12,9 @@ from typing import List, Optional
 
 from app.schemas.patient import DiagnosisItem
 from app.services.llm.base import (
-    FALLBACK_ICD10_CODE,
-    FALLBACK_ICD10_DESCRIPTION,
     MedicalCodingService,
+    fallback_coding,
+    fallback_diagnosis,
 )
 
 logger = logging.getLogger(__name__)
@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 
 class NoOpMedicalCodingService(MedicalCodingService):
     """An LLM service that returns fallback codes without calling any LLM."""
+
+    model_name = "noop"
 
     def extract_diagnoses(
         self,
@@ -31,25 +33,12 @@ class NoOpMedicalCodingService(MedicalCodingService):
         plan: Optional[str],
     ) -> List[DiagnosisItem]:
         logger.info("NoOp LLM backend active — returning fallback diagnosis (R69).")
-        return [
-            DiagnosisItem(
-                icd10Code=FALLBACK_ICD10_CODE,
-                description=f"{FALLBACK_ICD10_DESCRIPTION} (LLM deshabilitado)",
-            )
-        ]
+        return [fallback_diagnosis()]
 
     def code_family_history_item(self, condition_description: str) -> dict:
         logger.info("NoOp LLM backend active — returning fallback code (R69).")
-        return {
-            "icd10Code": FALLBACK_ICD10_CODE,
-            "icd11Code": None,
-            "description": f"{condition_description} — {FALLBACK_ICD10_DESCRIPTION} (LLM deshabilitado)",
-        }
+        return fallback_coding()
 
     def code_chronic_condition(self, chronic_description: str) -> dict:
         logger.info("NoOp LLM backend active — returning fallback code (R69).")
-        return {
-            "icd10Code": FALLBACK_ICD10_CODE,
-            "icd11Code": None,
-            "description": f"{chronic_description} — {FALLBACK_ICD10_DESCRIPTION} (LLM deshabilitado)",
-        }
+        return fallback_coding()

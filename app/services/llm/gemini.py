@@ -13,10 +13,15 @@ import logging
 from typing import List, Optional
 
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
+from app.core.config import settings
 from app.schemas.patient import DiagnosisItem
-from app.services.llm.base import FALLBACK_ICD10_CODE, FALLBACK_ICD10_DESCRIPTION
+from app.services.llm.base import (
+    FALLBACK_ICD10_CODE,
+    fallback_coding,
+    fallback_diagnosis,
+)
 from app.services.llm.prompts import (
     SYSTEM_INSTRUCTION,
     SYSTEM_INSTRUCTION_CHRONIC_CONDITION,
@@ -36,36 +41,32 @@ logger = logging.getLogger(__name__)
 
 
 def _make_fallback_diagnosis(reason: str) -> DiagnosisItem:
-    """Create an honest fallback diagnosis (R69) with the failure reason."""
-    return DiagnosisItem(
-        icd10Code=FALLBACK_ICD10_CODE,
-        description=f"{FALLBACK_ICD10_DESCRIPTION} ({reason})",
-    )
+    """
+    Honest fallback diagnosis (R69). The reason goes to the log, not into the
+    clinical description a professional will read.
+    """
+    logger.warning("Diagnosis extraction fell back to %s: %s", FALLBACK_ICD10_CODE, reason)
+    return fallback_diagnosis()
 
 
-def _make_fallback_dict(description: str, reason: str) -> dict:
-    """Create an honest fallback dict (R69) for family history / chronic conditions."""
-    return {
-        "icd10Code": FALLBACK_ICD10_CODE,
-        "icd11Code": None,
-        "description": f"{description} — {FALLBACK_ICD10_DESCRIPTION} ({reason})",
-    }
+def _make_fallback_dict(reason: str) -> dict:
+    """Honest fallback (R69) for family history / chronic conditions."""
+    logger.warning("Background coding fell back to %s: %s", FALLBACK_ICD10_CODE, reason)
+    return fallback_coding()
 
 
 def _validate_and_fix_diagnosis(diag: DiagnosisItem) -> DiagnosisItem:
     """
-    Validate ICD-10/11 codes against the Vulcano catalog.
-    If ICD-10 is invalid, replace the whole diagnosis with R69.
-    If ICD-11 is invalid, strip it (ICD-11 is optional).
+    Validate ICD-10/11 codes against the catalog.
+    ICD-10 is normalised ('J45.9' → 'J459') and a category with subcategories
+    becomes its unspecified one ('J45' → 'J459'), the same rule the prompt
+    gives; if it is still invalid, the whole diagnosis becomes R69. If ICD-11
+    is invalid, strip it (ICD-11 is optional).
     """
-    if not terminology.validate_icd10(diag.icd10Code):
-        logger.warning(
-            "ICD-10 code '%s' not found in Vulcano catalog — replacing with %s",
-            diag.icd10Code, FALLBACK_ICD10_CODE,
-        )
-        return _make_fallback_diagnosis(
-            f"Código LLM '{diag.icd10Code}' no válido en catálogo MinSalud"
-        )
+    icd10 = terminology.terminal_icd10(diag.icd10Code)
+    if icd10 is None:
+        return _make_fallback_diagnosis("LLM ICD-10 code not in the catalog")
+    diag.icd10Code = icd10
 
     # ICD-11 is optional — if invalid, just strip it
     if diag.icd11Code and not terminology.validate_icd11(diag.icd11Code):
@@ -80,17 +81,10 @@ def _validate_and_fix_diagnosis(diag: DiagnosisItem) -> DiagnosisItem:
 
 def _validate_and_fix_dict(result: dict) -> dict:
     """Validate ICD codes in a family history / chronic condition dict."""
-    icd10 = result.get("icd10Code", "")
-    if not terminology.validate_icd10(icd10):
-        logger.warning(
-            "ICD-10 code '%s' not found in Vulcano catalog — replacing with %s",
-            icd10, FALLBACK_ICD10_CODE,
-        )
-        result["icd10Code"] = FALLBACK_ICD10_CODE
-        result["description"] = (
-            f"{result.get('description', '')} "
-            f"(Código LLM '{icd10}' no válido en catálogo MinSalud)"
-        )
+    icd10 = terminology.terminal_icd10(result.get("icd10Code"))
+    if icd10 is None:
+        return _make_fallback_dict("LLM ICD-10 code not in the catalog")
+    result["icd10Code"] = icd10
 
     icd11 = result.get("icd11Code")
     if icd11 and not terminology.validate_icd11(icd11):
@@ -98,6 +92,21 @@ def _validate_and_fix_dict(result: dict) -> dict:
         result["icd11Code"] = None
 
     return result
+
+
+def _failure(exc: Exception) -> str:
+    """
+    What a failed call logs: the exception type and, for an API error, its
+    HTTP code and status (PERMISSION_DENIED, RESOURCE_EXHAUSTED…).
+
+    Never the message, which can quote the clinical text sent. The type alone
+    (ClientError) did not say that every call was refused for the project's
+    billing (backend audit 2026-11-30,
+    be-30nov26-vertex-bloqueado-por-facturacion-todo-r69).
+    """
+    if isinstance(exc, errors.APIError):
+        return f"{type(exc).__name__} code={exc.code} status={exc.status}"
+    return type(exc).__name__
 
 
 class GeminiMedicalCodingService:
@@ -108,7 +117,12 @@ class GeminiMedicalCodingService:
 
     def __init__(self, model_name: str, project_id: Optional[str] = None) -> None:
         self.client = genai.Client(
-            vertexai=True, project=project_id, location="global"
+            vertexai=True,
+            project=project_id,
+            location=settings.LLM_LOCATION,
+            # A timeout surfaces as an exception, which every caller already
+            # turns into the R69 fallback.
+            http_options=types.HttpOptions(timeout=int(settings.LLM_TIMEOUT_SECONDS * 1000)),
         )
         self.model_name = model_name
         logger.info(f"Gemini Medical Coding Service initialized: {model_name}")
@@ -151,7 +165,8 @@ class GeminiMedicalCodingService:
             ],
             config=config,
         )
-        return response.text
+        # No text (a blocked answer) fails json.loads like a malformed one.
+        return response.text or ""
 
     # -----------------------------------------------------------------
     # extract_diagnoses
@@ -178,8 +193,8 @@ class GeminiMedicalCodingService:
             return validated
 
         except Exception as e:
-            logger.error("Error extracting diagnoses with Gemini: %s", type(e).__name__)
-            return [_make_fallback_diagnosis("Fallo en extracción IA")]
+            logger.error("Error extracting diagnoses with Gemini: %s", _failure(e))
+            return [_make_fallback_diagnosis("Gemini call failed")]
 
     # -----------------------------------------------------------------
     # code_family_history_item
@@ -201,8 +216,8 @@ class GeminiMedicalCodingService:
             return _validate_and_fix_dict(result)
 
         except Exception as e:
-            logger.error("Error coding family history with Gemini: %s", type(e).__name__)
-            return _make_fallback_dict(condition_description, "Fallo en codificación IA")
+            logger.error("Error coding family history with Gemini: %s", _failure(e))
+            return _make_fallback_dict("Gemini call failed")
 
     # -----------------------------------------------------------------
     # code_chronic_condition
@@ -224,5 +239,5 @@ class GeminiMedicalCodingService:
             return _validate_and_fix_dict(result)
 
         except Exception as e:
-            logger.error("Error coding chronic condition with Gemini: %s", type(e).__name__)
-            return _make_fallback_dict(chronic_description, "Fallo en codificación IA")
+            logger.error("Error coding chronic condition with Gemini: %s", _failure(e))
+            return _make_fallback_dict("Gemini call failed")

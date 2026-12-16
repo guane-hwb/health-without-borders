@@ -11,6 +11,7 @@ env/
 # Python Cache & Build
 datalake/
 .ruff_cache/
+.mypy_cache/
 __pycache__/
 *.pyc
 *.pyo
@@ -32,11 +33,25 @@ wheels/
 
 # Secrets & Local Config
 .env
+.env.example
+.vscode/
+.idea/
+
+# Build & deploy configuration (not needed at runtime)
+Dockerfile
+.dockerignore
+.gcloudignore
+cloudbuild.yaml
+docker-compose.yml
 gcp_key.json
 *.pem
 cloud-sql-proxy
 
-# Testing
+# Testing (cloudbuild.yaml runs the tests in the build context before the
+# image is built, and they leave a SQLite file there)
+*.db
+*.sqlite
+*.sqlite3
 .pytest_cache/
 tests/
 pytest.ini

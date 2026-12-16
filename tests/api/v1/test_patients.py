@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from app.api.deps import get_current_user
 from app.db.models import Patient, UserRole
 from app.main import app
-from app.schemas.patient import PatientFullRecord
+from app.schemas.patient import DiagnosisItem, PatientFullRecord
 from app.services.fhir import fhir_backend
 from app.services.patient_service import (
     DeviceUidConflictError,
@@ -39,7 +39,7 @@ class MockUnauthorized:
     organization_id = "org-123"
 
 
-# RDA-compliant mock payload (Resolution 1888/2025 + IG RDA v0.8.1 / schema v3.0)
+# RDA-compliant mock payload (Resolution 1888/2025 + RDA guide 1.0.3 / schema v3.0)
 MOCK_PATIENT_PAYLOAD = {
     "patientId": "TEST-UNIT-001",
     "device_uid": "04:A2:TEST:UID",
@@ -272,7 +272,7 @@ def test_sync_duplicate_device_uid_returns_409(client: TestClient, db_session):
     )
 
 
-def test_sync_bracelet_replacement_conflict_returns_409(client: TestClient):
+def test_sync_device_replacement_conflict_returns_409(client: TestClient):
     """Reassigning an existing patient's device_uid to a tag owned by another
     patient is rejected with 409, not 500."""
     a = _sync_patient(client, payload=MOCK_PATIENT_PAYLOAD)
@@ -299,7 +299,7 @@ def _payload_with(payload=None, **patient_info):
 
 
 def test_sync_same_document_new_device_uid_returns_409(client: TestClient, db_session):
-    """The same person re-registered from scratch — new bracelet, new
+    """The same person re-registered from scratch — new patient device, new
     frontend patientId — is rejected with 409 instead of creating a second
     record and splitting the clinical history."""
     first = _sync_patient(client)
@@ -397,8 +397,8 @@ def test_resync_same_patient_is_not_a_duplicate(client: TestClient, db_session):
     assert db_session.query(Patient).count() == 1
 
 
-def test_bracelet_replacement_is_not_a_duplicate(client: TestClient, db_session):
-    """A legitimate bracelet replacement keeps the document and changes only
+def test_device_replacement_is_not_a_duplicate(client: TestClient, db_session):
+    """A legitimate device replacement keeps the document and changes only
     the tag — it must not trip the duplicate-identity guard."""
     assert _sync_patient(client).status_code == 201
 
@@ -438,7 +438,11 @@ def test_create_duplicate_identity_raises_domain_error(db_session):
 
 
 def _raise_integrity_error(*args, **kwargs):
-    raise IntegrityError("commit", {}, Exception("UNIQUE constraint failed"))
+    raise IntegrityError("commit", {}, Exception("UNIQUE constraint failed: patients.device_uid"))
+
+
+def _raise_foreign_key_error(*args, **kwargs):
+    raise IntegrityError("commit", {}, Exception("FOREIGN KEY constraint failed"))
 
 
 def test_create_patient_integrity_error_maps_to_conflict(db_session, monkeypatch):
@@ -453,15 +457,15 @@ def test_create_patient_integrity_error_maps_to_conflict(db_session, monkeypatch
         create_or_update_patient(db_session, record, org_id="org-123")
 
 
-def test_bracelet_replacement_integrity_error_maps_to_conflict(
+def test_device_replacement_integrity_error_maps_to_conflict(
     db_session, monkeypatch
 ):
-    """Same race safety net, but on the bracelet-replacement (update) path."""
+    """Same race safety net, but on the device-replacement (update) path."""
     # First create the patient with a real commit.
     record = PatientFullRecord.model_validate(MOCK_PATIENT_PAYLOAD)
     create_or_update_patient(db_session, record, org_id="org-123")
 
-    # Re-sync the same patient with a new, unused tag → bracelet replacement.
+    # Re-sync the same patient with a new, unused tag → device replacement.
     updated = PatientFullRecord.model_validate(
         {**MOCK_PATIENT_PAYLOAD, "device_uid": "04:A2:TEST:NEWUID"}
     )
@@ -469,6 +473,57 @@ def test_bracelet_replacement_integrity_error_maps_to_conflict(
 
     with pytest.raises(DeviceUidConflictError):
         create_or_update_patient(db_session, updated, org_id="org-123")
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_other_integrity_errors_are_not_patient_device_conflicts(db_session, monkeypatch, existing):
+    """be-oct26-integrityerror-mal-clasificado: every IntegrityError was a 409."""
+    record = PatientFullRecord.model_validate(MOCK_PATIENT_PAYLOAD)
+    if existing:
+        create_or_update_patient(db_session, record, org_id="org-123")
+    monkeypatch.setattr(db_session, "commit", _raise_foreign_key_error)
+
+    with pytest.raises(IntegrityError):
+        create_or_update_patient(db_session, record, org_id="org-123")
+
+
+@pytest.mark.parametrize("message", [
+    "UNIQUE constraint failed: patients.device_uid",
+    "UNIQUE constraint failed: patients.frontend_patient_id, patients.organization_id",
+])
+def test_a_new_patient_created_meanwhile_by_the_same_sync_is_a_transient_error(
+    db_session, message
+):
+    """The app retried while its first attempt was still running: retrying is right."""
+    from app.services.patient_service import (
+        ConcurrentSyncError,
+        _raise_for_new_patient_conflict,
+    )
+
+    record = PatientFullRecord.model_validate(MOCK_PATIENT_PAYLOAD)
+    create_or_update_patient(db_session, record, org_id="org-123")  # the first attempt
+
+    with pytest.raises(ConcurrentSyncError):
+        _raise_for_new_patient_conflict(
+            db_session, IntegrityError("commit", {}, Exception(message)), record
+        )
+
+
+def test_the_concurrent_sync_error_is_a_503_the_app_retries(client: TestClient, monkeypatch):
+    from app.api.v1.endpoints import patients
+    from app.services.patient_service import ConcurrentSyncError
+
+    def racing(*args, **kwargs):
+        raise ConcurrentSyncError("created meanwhile")
+
+    monkeypatch.setattr(patients, "create_or_update_patient", racing)
+    _override_doctor()
+    response = client.post("/api/v1/patients/sync", json=MOCK_PATIENT_PAYLOAD)
+    _clear_overrides()
+
+    assert response.status_code == 503
+    assert response.json()["code"] == "sync_in_progress"
+    assert response.headers["retry-after"] == "5"
 
 
 def test_sync_patient_with_visit_generates_multiple_bundles(client: TestClient):
@@ -779,7 +834,7 @@ def test_global_patient_same_tag_across_orgs_merges(
 ):
     """
     Patients are global: a second organization scanning the same child's
-    bracelet merges its visit into the existing record instead of colliding
+    patient device merges its visit into the existing record instead of colliding
     on the unique device_uid (409) or creating a duplicate. The server-side
     merge preserves the first organization's visit as well.
     """
@@ -790,7 +845,7 @@ def test_global_patient_same_tag_across_orgs_merges(
     _clear_overrides()
     assert first.status_code == 201
 
-    # Org B scans the SAME bracelet (same device_uid, same identity document)
+    # Org B scans the SAME patient device (same device_uid, same identity document)
     # with its own app-generated patientId and records a different visit.
     class MockDoctorOrgB:
         email = "doctor.b@ngo-b.org"
@@ -812,7 +867,7 @@ def test_global_patient_same_tag_across_orgs_merges(
 
     assert response.status_code == 201
 
-    # Exactly one record exists for that bracelet...
+    # Exactly one record exists for that patient device...
     rows = (
         db_session.query(Patient)
         .filter(Patient.device_uid == MOCK_PATIENT_WITH_VISIT["device_uid"])
@@ -832,7 +887,7 @@ def test_global_patient_same_tag_different_identity_rejected(
     client: TestClient, db_session
 ):
     """
-    The cross-org merge is identity-guarded: a bracelet presenting a
+    The cross-org merge is identity-guarded: a patient device presenting a
     different identity document is refused with 409, never silently merged
     into the wrong child's record.
     """
@@ -884,10 +939,10 @@ def test_scan_success(client: TestClient):
     """Scanning a registered device with guardian UID returns the patient record."""
     _sync_patient(client)
 
-    response = client.get(
-        f"/api/v1/patients/scan/{MOCK_PATIENT_PAYLOAD['device_uid']}",
-        headers={"X-Guardian-Device-UID": MOCK_PATIENT_PAYLOAD["guardianInfo"]["device_uid"]},
-    )
+    response = client.post("/api/v1/patients/scan", json={
+        "device_uid": MOCK_PATIENT_PAYLOAD["device_uid"],
+        "guardian_device_uid": MOCK_PATIENT_PAYLOAD["guardianInfo"]["device_uid"],
+    })
     _clear_overrides()
 
     assert response.status_code == 200
@@ -901,7 +956,9 @@ def test_scan_success(client: TestClient):
 def test_scan_not_found(client: TestClient):
     """Scanning an unregistered device returns 404."""
     _override_doctor()
-    response = client.get("/api/v1/patients/scan/NONEXISTENT-UID")
+    response = client.post("/api/v1/patients/scan", json={
+        "device_uid": "NONEXISTENT-UID",
+    })
     _clear_overrides()
 
     assert response.status_code == 404
@@ -909,26 +966,26 @@ def test_scan_not_found(client: TestClient):
 
 
 def test_scan_minor_requires_guardian(client: TestClient):
-    """Scanning a minor's bracelet without guardian UID returns 403."""
+    """Scanning a minor's device without guardian UID returns 403."""
     _sync_patient(client)
 
-    response = client.get(
-        f"/api/v1/patients/scan/{MOCK_PATIENT_PAYLOAD['device_uid']}"
-    )
+    response = client.post("/api/v1/patients/scan", json={
+        "device_uid": MOCK_PATIENT_PAYLOAD["device_uid"],
+    })
     _clear_overrides()
 
     assert response.status_code == 403
-    assert "Guardian bracelet scan required" in response.json()["detail"]
+    assert "Guardian device scan required" in response.json()["detail"]
 
 
 def test_scan_minor_wrong_guardian(client: TestClient):
-    """Scanning a minor's bracelet with a wrong guardian UID returns 403."""
+    """Scanning a minor's device with a wrong guardian UID returns 403."""
     _sync_patient(client)
 
-    response = client.get(
-        f"/api/v1/patients/scan/{MOCK_PATIENT_PAYLOAD['device_uid']}",
-        headers={"X-Guardian-Device-UID": "WRONG-GUARDIAN-UID"},
-    )
+    response = client.post("/api/v1/patients/scan", json={
+        "device_uid": MOCK_PATIENT_PAYLOAD["device_uid"],
+        "guardian_device_uid": "WRONG-GUARDIAN-UID",
+    })
     _clear_overrides()
 
     assert response.status_code == 403
@@ -936,7 +993,7 @@ def test_scan_minor_wrong_guardian(client: TestClient):
 
 
 def test_scan_minor_accepts_guardian2_uid(client: TestClient):
-    """Scanning a minor's bracelet with guardian2's UID should succeed."""
+    """Scanning a minor's device with guardian2's UID should succeed."""
     payload_with_g2 = {
         **MOCK_PATIENT_PAYLOAD,
         "patientId": "TEST-UNIT-G2-001",
@@ -954,10 +1011,10 @@ def test_scan_minor_accepts_guardian2_uid(client: TestClient):
         client.post("/api/v1/patients/sync", json=payload_with_g2)
 
     # Scan using guardian2's UID
-    response = client.get(
-        f"/api/v1/patients/scan/{payload_with_g2['device_uid']}",
-        headers={"X-Guardian-Device-UID": "GUARDIAN2-UID-001"},
-    )
+    response = client.post("/api/v1/patients/scan", json={
+        "device_uid": payload_with_g2["device_uid"],
+        "guardian_device_uid": "GUARDIAN2-UID-001",
+    })
     _clear_overrides()
 
     assert response.status_code == 200
@@ -1115,6 +1172,28 @@ def test_search_wrong_document_returns_404(client: TestClient):
 
     assert response.status_code == 404
     assert "No patient found" in response.json()["detail"]
+
+
+def test_search_with_only_separators_does_not_match_an_undocumented_patient(client: TestClient):
+    """
+    "---" passes the length check but normalizes to an empty number. It must
+    not match a stored patient whose number is empty too: that is a child with
+    no document, found otherwise from a birth date and two name prefixes.
+    """
+    payload = deepcopy(MOCK_PATIENT_PAYLOAD)
+    payload["patientInfo"]["identification"] = {"documentType": "MS", "documentNumber": ""}
+    assert _sync_patient(client, payload).status_code == 201
+
+    params = {
+        "document_number": "---",
+        "birth_date": "2020-01-01",
+        "first_name": "Sa",
+        "last_name": "Ro",
+    }
+    response = client.post("/api/v1/patients/search", json=params)
+    _clear_overrides()
+
+    assert response.status_code == 404
 
 
 def test_search_wrong_name_returns_404(client: TestClient):
@@ -1530,10 +1609,10 @@ def test_scan_patient_from_different_org(client: TestClient):
 
     app.dependency_overrides[get_current_user] = lambda: MockDoctorOrgB()
 
-    response = client.get(
-        f"/api/v1/patients/scan/{MOCK_PATIENT_PAYLOAD['device_uid']}",
-        headers={"X-Guardian-Device-UID": MOCK_PATIENT_PAYLOAD["guardianInfo"]["device_uid"]},
-    )
+    response = client.post("/api/v1/patients/scan", json={
+        "device_uid": MOCK_PATIENT_PAYLOAD["device_uid"],
+        "guardian_device_uid": MOCK_PATIENT_PAYLOAD["guardianInfo"]["device_uid"],
+    })
     _clear_overrides()
 
     assert response.status_code == 200
@@ -1555,7 +1634,8 @@ def test_patient_repr(client: TestClient, db_session):
     patient = db_session.query(Patient).first()
     text = repr(patient)
     assert "Patient" in text
-    assert patient.frontend_patient_id in text
+    assert patient.id in text
+    assert patient.document_number not in text
 
 
 # ============================================================================
@@ -1615,6 +1695,53 @@ def test_rate_limit_no_forwarded_uses_peer():
     assert _get_real_client_ip(request) == "203.0.113.5"
 
 
+@pytest.mark.parametrize(
+    "authorization",
+    [None, "Basic abc", "Bearer not-a-jwt", "Bearer "],
+)
+def test_user_rate_limit_key_without_a_valid_token_uses_the_ip(authorization):
+    """No usable bearer token: the key falls back to the client IP."""
+    from unittest.mock import MagicMock
+
+    from app.core.rate_limit import user_or_client_ip
+
+    request = MagicMock()
+    request.headers = {} if authorization is None else {"authorization": authorization}
+    request.client.host = "203.0.113.5"
+    assert user_or_client_ip(request) == "203.0.113.5"
+
+
+def test_user_rate_limit_key_without_a_subject_uses_the_ip():
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import MagicMock
+
+    import jwt as pyjwt
+
+    from app.core.config import settings
+    from app.core.rate_limit import user_or_client_ip
+
+    token = pyjwt.encode(
+        {"exp": datetime.now(timezone.utc) + timedelta(minutes=5)},
+        settings.SECRET_KEY,
+        algorithm=settings.ALGORITHM,
+    )
+    request = MagicMock()
+    request.headers = {"authorization": f"Bearer {token}"}
+    request.client.host = "203.0.113.5"
+    assert user_or_client_ip(request) == "203.0.113.5"
+
+
+def test_user_rate_limit_key_is_the_token_subject():
+    from unittest.mock import MagicMock
+
+    from app.core.rate_limit import user_or_client_ip
+    from app.core.security import create_access_token
+
+    request = MagicMock()
+    request.headers = {"authorization": f"Bearer {create_access_token('user-42')}"}
+    assert user_or_client_ip(request) == "user:user-42"
+
+
 def test_rate_limit_redis_branch():
     """When REDIS_URL is set, the limiter uses Redis storage."""
     from unittest.mock import patch
@@ -1625,3 +1752,124 @@ def test_rate_limit_redis_branch():
         mock_settings.REDIS_URL = "redis://fake:6379/0"
         limiter = _build_limiter()
         assert limiter is not None
+
+
+# ============================================================================
+# ROLE GUARDS, LLM DIAGNOSIS EXTRACTION AND UNEXPECTED ERRORS
+# ============================================================================
+
+
+class MockSuperAdmin:
+    email = "sa@hwb.org"
+    id = "test-superadmin-id"
+    role = UserRole.superadmin
+    organization_id = "org-hq"
+
+
+def test_scan_by_get_is_gone(client: TestClient):
+    """The UID never goes in a URL: the old GET route no longer exists."""
+    _sync_patient(client)
+
+    response = client.get(f"/api/v1/patients/scan/{MOCK_PATIENT_PAYLOAD['device_uid']}")
+    _clear_overrides()
+
+    assert response.status_code in (404, 405)
+    assert "patientInfo" not in response.text
+
+
+def test_scan_forbidden_for_superadmin(client: TestClient):
+    """Superadmins manage tenants; they never read clinical records."""
+    app.dependency_overrides[get_current_user] = lambda: MockSuperAdmin()
+    response = client.post("/api/v1/patients/scan", json={
+        "device_uid": MOCK_PATIENT_PAYLOAD["device_uid"],
+    })
+    _clear_overrides()
+
+    assert response.status_code == 403
+    assert "Only medical staff" in response.json()["detail"]
+
+
+def test_search_forbidden_for_superadmin(client: TestClient):
+    app.dependency_overrides[get_current_user] = lambda: MockSuperAdmin()
+    params = {
+        "document_number": "VZ-9876543",
+        "birth_date": "2020-01-01",
+        "first_name": "Santiago",
+        "last_name": "Rodríguez",
+    }
+    response = client.post("/api/v1/patients/search", json=params)
+    _clear_overrides()
+
+    assert response.status_code == 403
+
+
+def test_sync_forbidden_for_org_admin(client: TestClient, db_session):
+    """org_admin can look patients up but cannot create or update records."""
+    app.dependency_overrides[get_current_user] = lambda: MockUnauthorized()
+    with patch.object(fhir_backend, "send_bundle") as mock_gcp:
+        response = client.post("/api/v1/patients/sync", json=MOCK_PATIENT_PAYLOAD)
+    _clear_overrides()
+
+    assert response.status_code == 403
+    assert "Only doctors and nurses" in response.json()["detail"]
+    mock_gcp.assert_not_called()
+    assert db_session.query(Patient).count() == 0
+
+
+def test_sync_visit_without_diagnosis_uses_llm(client: TestClient, db_session):
+    """A visit synced without diagnoses gets them from the LLM before persisting."""
+    payload = deepcopy(MOCK_PATIENT_WITH_VISIT)
+    payload["medicalHistory"][0]["diagnosis"] = []
+    evaluation = payload["medicalHistory"][0]["clinicalEvaluation"]
+
+    _override_doctor()
+    with (
+        patch(
+            "app.api.v1.endpoints.patients.medical_llm_processor.extract_diagnoses",
+            return_value=[
+                DiagnosisItem(icd10Code="J069", description="Infección respiratoria aguda")
+            ],
+        ) as mock_extract,
+        patch.object(fhir_backend, "send_bundle") as mock_gcp,
+    ):
+        mock_gcp.return_value = {"status": "success", "google_response": {}}
+        response = client.post("/api/v1/patients/sync", json=payload)
+    _clear_overrides()
+
+    assert response.status_code == 201, response.text
+    mock_extract.assert_called_once_with(
+        history=evaluation["historyOfCurrentIllness"],
+        physical=evaluation["generalPhysicalExamination"],
+        systems=evaluation["systemsExamination"],
+        plan=evaluation["treatmentPlanObservations"],
+    )
+    saved = db_session.query(Patient).filter(Patient.frontend_patient_id == "TEST-UNIT-002").one()
+    diagnosis = saved.full_record_json["medicalHistory"][0]["diagnosis"]
+    assert [d["icd10Code"] for d in diagnosis] == ["J069"]
+
+
+def test_sync_unexpected_error_returns_500(client: TestClient):
+    """Any unforeseen failure is logged and surfaced as a generic 500."""
+    _override_doctor()
+    with patch(
+        "app.api.v1.endpoints.patients.create_or_update_patient",
+        side_effect=RuntimeError("database exploded"),
+    ):
+        response = client.post("/api/v1/patients/sync", json=MOCK_PATIENT_PAYLOAD)
+    _clear_overrides()
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Internal Server Error processing patient data."
+    assert "exploded" not in response.text
+
+
+def test_rate_limit_ignores_a_blank_forwarded_header():
+    """A header with only commas and spaces names nobody: use the connection."""
+    from unittest.mock import MagicMock
+
+    from app.core.rate_limit import _get_real_client_ip
+
+    request = MagicMock()
+    request.headers = {"x-forwarded-for": " , ,"}
+    request.client.host = "10.1.2.3"
+    assert _get_real_client_ip(request) == "10.1.2.3"

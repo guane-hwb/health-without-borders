@@ -378,7 +378,7 @@ def _guardian(signature=None, *, with_consent=True, **consent_extra) -> dict:
     """A guardian dict, optionally with a consent block and signature.
 
     ``with_consent=False`` omits the consent block entirely (as a guardian
-    reconstructed from a card that never captured consent would look).
+    reconstructed from a device that never captured consent would look).
     """
     g = {"name": "María Pérez", "phone": "+57300000"}
     if with_consent:
@@ -392,7 +392,7 @@ def _guardian(signature=None, *, with_consent=True, **consent_extra) -> dict:
 
 class TestPreserveConsentSignature:
     def test_restores_signature_when_incoming_omits_it(self):
-        """Card-sourced guardian (signature stripped) keeps the server PNG."""
+        """Device-sourced guardian (signature stripped) keeps the server PNG."""
         server = _guardian(signature="iVBORw0KGgo=")
         incoming = _guardian()  # consent present but no signatureBase64
         result = _preserve_consent_signature(server, incoming)
@@ -448,11 +448,11 @@ class TestPreserveConsentSignature:
 
 class TestMergePreservesGuardianSignature:
     def test_merge_restores_stripped_guardian_signature(self):
-        """End-to-end: a card-sourced record keeps the server signature."""
+        """End-to-end: a device-sourced record keeps the server signature."""
         server = _make_record()
         server["guardianInfo"] = _guardian(signature="SERVER-PNG")
         incoming = _make_record()
-        incoming["guardianInfo"] = _guardian()  # stripped by the card writer
+        incoming["guardianInfo"] = _guardian()  # stripped by the guardian device writer
 
         merged = merge_patient_records(server, incoming)
 
@@ -470,3 +470,53 @@ class TestMergePreservesGuardianSignature:
             merged["guardian2Info"]["consent"]["signatureBase64"]
             == "G2-SERVER-PNG"
         )
+
+
+class TestServerAttribution:
+    """F4: a visit or vaccine new to the server never keeps client-chosen attribution."""
+
+    RECORDED_BY = {
+        "recordedByOrganizationId": "org-servidor",
+        "recordedByUserId": "user-servidor",
+        "recordedAt": "2026-10-26T12:00:00+00:00",
+    }
+
+    def test_new_items_get_the_servers_attribution(self):
+        incoming = {
+            "medicalHistory": [{"encounterIdentifier": "v1", "recordedByOrganizationId": "org-elegida",
+                                "recordedByUserId": "user-elegido", "recordedAt": "2020-01-01"}],
+            "vaccinationRecord": [{"vaccinationId": "x1"}],
+        }
+
+        merged = merge_patient_records({}, incoming, recorded_by=self.RECORDED_BY)
+
+        for item in (merged["medicalHistory"][0], merged["vaccinationRecord"][0]):
+            for field, value in self.RECORDED_BY.items():
+                assert item[field] == value
+
+    def test_items_already_stamped_by_the_endpoint_keep_their_time(self):
+        stamped = {"vaccinationId": "x1", "recordedByOrganizationId": "org-servidor",
+                   "recordedByUserId": "user-servidor", "recordedAt": "2026-10-26T11:59:58+00:00"}
+
+        merged = merge_patient_records({}, {"vaccinationRecord": [stamped]},
+                                       recorded_by=self.RECORDED_BY)
+
+        assert merged["vaccinationRecord"][0] == stamped
+
+    def test_stored_items_keep_their_attribution(self):
+        stored = {"vaccinationId": "x1", "recordedByOrganizationId": "org-original",
+                  "recordedByUserId": "user-original"}
+
+        merged = merge_patient_records(
+            {"vaccinationRecord": [stored]}, {"vaccinationRecord": [dict(stored)]},
+            recorded_by=self.RECORDED_BY,
+        )
+
+        assert merged["vaccinationRecord"] == [stored]
+
+    def test_without_attribution_nothing_is_stamped(self):
+        item = {"vaccinationId": "x1", "recordedByUserId": "user-elegido"}
+
+        merged = merge_patient_records({}, {"vaccinationRecord": [item]})
+
+        assert merged["vaccinationRecord"] == [item]

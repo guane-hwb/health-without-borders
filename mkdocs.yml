@@ -63,7 +63,17 @@ nav:
   - Infrastructure and Security:
     - Database Schema: infrastructure/database.md
     - GCP Deployment: infrastructure/gcp-deploy.md
+    - Deployment without Google Cloud: infrastructure/self-hosted-deploy.md
     - FHIR Store Configuration: infrastructure/healthcare-api.md
     - Security Protocols: infrastructure/security.md
     - NFC Key Management: infrastructure/nfc-key-management.md
+    - NFC Write Metrics: infrastructure/nfc-write-metrics.md
     - ISO 27001 Mapping: infrastructure/iso27001-technical-mapping.md
+  - Compliance:
+    - DPG Self-Assessment: compliance/dpg-checklist.md
+    - Platform Independence: compliance/platform-independence.md
+    - Software Bill of Materials: compliance/sbom.md
+    - Extracting Non-PII Data: compliance/non-pii-data-extraction.md
+    - Technical Privacy Facts: compliance/privacy-facts.md
+    - Content and Harassment Policy: compliance/content-and-harassment-policy.md
+    - SDG Targets: compliance/sdg-targets.md

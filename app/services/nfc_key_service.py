@@ -19,7 +19,8 @@ from typing import Optional
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
+from app.core.config import NFC_MAX_KEY_VERSION, settings
+from app.core.errors import StartupCheckError
 from app.core.key_wrapper import (
     EnvKekWrapper,
     KeyWrapper,
@@ -38,6 +39,12 @@ logger = logging.getLogger(__name__)
 #: is well inside the minute the access token already allows.
 _CACHE_TTL_SECONDS = 60
 
+#: How old a ring may be and still be served while the database cannot be read.
+#: Another instance may have revoked a version since this one last read the
+#: ring; past this age, no keys are better than a ring that may hold a revoked
+#: one (security review N10). The app keeps the ring it has.
+_FALLBACK_MAX_AGE_SECONDS = 600
+
 _cache_lock = threading.Lock()
 _cached_ring: Optional[dict] = None
 _cached_at: float = 0.0
@@ -49,6 +56,29 @@ def kek_wrapper() -> Optional[KeyWrapper]:
     if not kek:
         return None
     return EnvKekWrapper(kek)
+
+
+def last_known_keyring() -> Optional[dict]:
+    """
+    The most recent ring assembled from the database, if it is less than
+    ``_FALLBACK_MAX_AGE_SECONDS`` old; None otherwise.
+
+    Used only when reading the database fails: serving a ring that was correct
+    a moment ago is safe, whereas falling back to the environment would hand
+    out whatever NFC_MASTER_KEY holds — a version that may have been revoked
+    precisely because it leaked. An older ring may hold a version another
+    instance has revoked since, so it is not served.
+    """
+    with _cache_lock:
+        if _cached_ring is None:
+            return None
+        if time.monotonic() - _cached_at > _FALLBACK_MAX_AGE_SECONDS:
+            logger.warning(
+                "The last NFC keyring read is too old to serve during a database "
+                "outage; serving no keys."
+            )
+            return None
+        return _cached_ring
 
 
 def invalidate_cache() -> None:
@@ -125,15 +155,43 @@ def ensure_initialised(db: Session) -> None:
     losing it costs offline reads across the whole fleet rather than only for
     rotated chips. That is a decision taken deliberately, and it is why the KEK
     backup procedure is a precondition for enabling this.
+
+    The import needs ``NFC_BOOTSTRAP_IMPORT``. An empty table is also what a
+    restore from a backup older than the KEK, or a table emptied by mistake,
+    looks like; importing then would bring back a version 0 that may have been
+    revoked after a leak, as the current version, with nothing said. Raises
+    ``StartupCheckError`` instead, and also when the event log shows the ring
+    existed before, flag or not.
     """
     wrapper = kek_wrapper()
     if wrapper is None:
         return
 
     if db.query(NfcKey).count() > 0:
+        if settings.NFC_BOOTSTRAP_IMPORT:
+            logger.warning(
+                "NFC_BOOTSTRAP_IMPORT is set but the keyring is already "
+                "initialised; remove it together with NFC_MASTER_KEY."
+            )
         return
 
     master = settings.NFC_MASTER_KEY.strip()
+    if master and db.query(NfcKeyEvent).count() > 0:
+        raise StartupCheckError(
+            "The NFC keyring table is empty but its event log is not: the ring "
+            "existed and its rows are missing. NFC_MASTER_KEY is not imported, "
+            "since it may be a revoked version. Restore nfc_keys and "
+            "nfc_keyring_state from a backup."
+        )
+    if master and not settings.NFC_BOOTSTRAP_IMPORT:
+        raise StartupCheckError(
+            "The NFC keyring table is empty. NFC_MASTER_KEY is imported as "
+            "version 0 only with NFC_BOOTSTRAP_IMPORT=true, on the first start "
+            "with a KEK. If this database was restored or the table emptied, "
+            "restore nfc_keys instead: the key in NFC_MASTER_KEY may have been "
+            "revoked."
+        )
+
     if not master:
         logger.warning(
             "NFC_KEK is configured but there is no NFC_MASTER_KEY to import; "
@@ -186,10 +244,10 @@ def rotate_to_new_version(
 
     previous = state.current_version
     new_version = _next_version(db)
-    if new_version > 255:
+    if new_version > NFC_MAX_KEY_VERSION:
         raise ValueError(
-            "Key version 255 is the highest the one-byte payload header can "
-            "carry. Retire old versions before rotating again."
+            f"Key version {NFC_MAX_KEY_VERSION} is the highest the one-byte payload header can "
+            "carry, and version numbers are never reused. Plan a re-keying of the fleet."
         )
 
     _insert_key(db, wrapper, version=new_version, material=generate_key())
@@ -359,6 +417,15 @@ def revoke_version(
     if was_current:
         # Something has to be current or nothing can be written at all.
         new_version = _next_version(db)
+        if new_version > NFC_MAX_KEY_VERSION:
+            # Same ceiling as rotation: a version the one-byte payload header
+            # cannot carry would leave the whole fleet without a write key.
+            db.rollback()
+            raise ValueError(
+                f"Key version {NFC_MAX_KEY_VERSION} is the highest the one-byte "
+                "payload header can carry; the current version cannot be revoked "
+                "and replaced. Plan a re-keying of the fleet."
+            )
         _insert_key(db, wrapper, version=new_version, material=generate_key())
         _log_event(
             db,
@@ -417,10 +484,9 @@ def keyring_status(db: Session) -> dict:
     """
     Versions and their state, with no key material.
 
-    With no KEK configured the tables may not even exist yet — they are created
-    by ``scripts/create_tables.py``, not at startup — so this reports the
-    environment's view without querying them. Otherwise merging this feature
-    would break the endpoint on every deployment until someone ran the script.
+    With no KEK configured the keyring lives in the environment, not in the
+    tables (which the startup migrations create but leave empty), so this
+    reports the environment's view without querying them.
     """
     if kek_wrapper() is None:
         env_ring = settings.nfc_keyring()

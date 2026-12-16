@@ -1,10 +1,11 @@
 import enum  # stdlib
 import uuid
+from datetime import date, datetime, timezone
+from typing import Any
 
 from sqlalchemy import (
     JSON,
     Boolean,
-    Column,
     Date,
     DateTime,
     ForeignKey,
@@ -12,9 +13,10 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy import Enum as SAEnum
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 
 from app.db.base import Base
@@ -27,13 +29,13 @@ class Organization(Base):
     """
     __tablename__ = "organizations"
     
-    id = Column(String, primary_key=True, index=True, default=lambda: str(uuid.uuid4()))
-    name = Column(String, unique=True, index=True, nullable=False)
-    is_active = Column(Boolean, default=True)
+    id: Mapped[str] = mapped_column(String, primary_key=True, index=True, default=lambda: str(uuid.uuid4()))
+    name: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
+    is_active: Mapped[bool | None] = mapped_column(Boolean, default=True)
     
     # Relationships
-    users = relationship("User", back_populates="organization")
-    patients = relationship("Patient", back_populates="organization")
+    users: Mapped[list["User"]] = relationship("User", back_populates="organization")
+    patients: Mapped[list["Patient"]] = relationship("Patient", back_populates="organization")
 
 class UserRole(str, enum.Enum):
     superadmin = "superadmin"
@@ -49,21 +51,58 @@ class User(Base):
     """
     __tablename__ = "users"
 
-    id = Column(String, primary_key=True, index=True, default=lambda: str(uuid.uuid4()))
+    id: Mapped[str] = mapped_column(String, primary_key=True, index=True, default=lambda: str(uuid.uuid4()))
     
     # Foreign Key: Binds user to an organization securely
-    organization_id = Column(String, ForeignKey("organizations.id"), nullable=False) 
+    organization_id: Mapped[str] = mapped_column(String, ForeignKey("organizations.id"), nullable=False) 
     
-    full_name = Column(String, index=True)
-    email = Column(String, unique=True, index=True, nullable=False)
-    hashed_password = Column(String, nullable=False)
+    full_name: Mapped[str | None] = mapped_column(String, index=True)
+    email: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
+    hashed_password: Mapped[str] = mapped_column(String, nullable=False)
     
     # Allowed roles: "superadmin", "org_admin", "doctor", "nurse"
-    role = Column(SAEnum(UserRole), nullable=False, default=UserRole.doctor)
-    is_active = Column(Boolean, default=True)
+    role: Mapped[UserRole] = mapped_column(SAEnum(UserRole), nullable=False, default=UserRole.doctor)
+    is_active: Mapped[bool | None] = mapped_column(Boolean, default=True)
+    token_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0"),
+        comment=(
+            "Stamped into every token as 'tv'. Incrementing it invalidates every "
+            "token issued before (deactivation, revoke-sessions, refresh reuse)."
+        ),
+    )
+    created_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True,
+        # No server default on purpose: rows that predate the column stay NULL
+        # instead of getting the migration time, which would invalidate every
+        # token issued before the deploy.
+        default=lambda: datetime.now(timezone.utc),
+        comment="Account creation time; NULL for accounts created before September 2026",
+    )
+    must_change_password: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false",
+        comment=(
+            "Set for an account created or reset by an administrator (who knows "
+            "the password); cleared when the user chooses their own."
+        ),
+    )
+    password_changed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True,
+        comment="Last change or reset of the password; NULL if never changed",
+    )
+    document_type: Mapped[str | None] = mapped_column(
+        String(5), nullable=True,
+        comment=(
+            "Identity document type of the professional (CC, CE, PA, PPT...); "
+            "the app puts it on the visits they record (RDA Elem. 49.1)"
+        ),
+    )
+    document_number: Mapped[str | None] = mapped_column(
+        String(32), nullable=True,
+        comment="Identity document number of the professional (RDA Elem. 49.2)",
+    )
 
     # Relationships
-    organization = relationship("Organization", back_populates="users")
+    organization: Mapped["Organization"] = relationship("Organization", back_populates="users")
 
 
 class Patient(Base):
@@ -82,7 +121,7 @@ class Patient(Base):
     __tablename__ = "patients"
 
     # 1. SERVER-GENERATED PRIMARY KEY
-    id = Column(
+    id: Mapped[str] = mapped_column(
         String, primary_key=True, index=True,
         default=lambda: str(uuid.uuid4()),
         comment="Server-generated UUID4 — the authoritative patient ID"
@@ -91,69 +130,94 @@ class Patient(Base):
     # Frontend-generated ID kept for sync correlation
     # Unique per organization so two orgs can independently register
     # the same frontend-generated ID without collision.
-    frontend_patient_id = Column(
+    frontend_patient_id: Mapped[str] = mapped_column(
         String, nullable=False, index=True,
         comment="Frontend-generated UUID sent during first sync"
     )
 
     # Foreign Key: Binds patient to the organization that registered them
-    organization_id = Column(String, ForeignKey("organizations.id"), nullable=False)
+    organization_id: Mapped[str] = mapped_column(String, ForeignKey("organizations.id"), nullable=False)
     
-    # 2. THE HARDWARE ID (NFC Bracelet / Barcode)
-    device_uid = Column(String, unique=True, index=True, nullable=False) 
+    # 2. THE HARDWARE ID (NFC patient device)
+    device_uid: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False) 
 
     # --- RDA Identification (Res. 866/2021 Elems. 2.1, 2.2) ---
-    document_type = Column(String(5), index=True, nullable=True,
+    document_type: Mapped[str | None] = mapped_column(String(5), index=True, nullable=True,
                            comment="Tipo de documento — CC, CE, PA, RC, TI, PT, etc.")
-    document_number = Column(String, index=True, nullable=True,
+    document_number: Mapped[str | None] = mapped_column(String, index=True, nullable=True,
                              comment="Número de documento de identidad del paciente")
     
     # --- Demographics ---
-    first_name = Column(String, index=True)
-    last_name = Column(String, index=True, comment="Primer apellido (Elem. 3.1)")
-    second_last_name = Column(String, nullable=True, comment="Segundo apellido (Elem. 3.2)")
-    birth_date = Column(Date)
-    biological_sex = Column(String(2), nullable=True, comment="Sexo biológico M/F/I (Elem. 5)")
-    blood_type = Column(String(5))
+    first_name: Mapped[str | None] = mapped_column(String, index=True)
+    last_name: Mapped[str | None] = mapped_column(String, index=True, comment="Primer apellido (Elem. 3.1)")
+    second_last_name: Mapped[str | None] = mapped_column(String, nullable=True, comment="Segundo apellido (Elem. 3.2)")
+    birth_date: Mapped[date | None] = mapped_column(Date)
+    biological_sex: Mapped[str | None] = mapped_column(String(2), nullable=True, comment="Sexo biológico M/F/I (Elem. 5)")
+    blood_type: Mapped[str | None] = mapped_column(String(5))
 
     # --- Nationality (Elems. 1.1, 1.2) — critical for migrant population ---
-    nationality_code = Column(String(3), index=True, nullable=True,
+    nationality_code: Mapped[str | None] = mapped_column(String(3), index=True, nullable=True,
                               comment="Código ISO 3166-1 alfa-3 del país de nacionalidad; "
                                       "el bundle FHIR lo convierte a numérico")
 
     # --- Guardian ---
-    guardian_name = Column(String)
-    guardian_phone = Column(String)
-    guardian2_name = Column(String, nullable=True, comment="Nombre del segundo guardián (opcional)")
-    guardian2_phone = Column(String, nullable=True, comment="Teléfono del segundo guardián (opcional)")
+    guardian_name: Mapped[str | None] = mapped_column(String)
+    guardian_phone: Mapped[str | None] = mapped_column(String)
+    guardian2_name: Mapped[str | None] = mapped_column(String, nullable=True, comment="Nombre del segundo guardián (opcional)")
+    guardian2_phone: Mapped[str | None] = mapped_column(String, nullable=True, comment="Teléfono del segundo guardián (opcional)")
     
     # --- Raw Full JSON Storage (authoritative clinical payload) ---
-    full_record_json = Column(JSON) 
+    full_record_json: Mapped[dict[str, Any] | None] = mapped_column(JSON) 
     
     # --- FHIR Sync Tracking ---
     # Track synced encounters by UUID instead of count
-    synced_encounter_ids = Column(
+    synced_encounter_ids: Mapped[list[str]] = mapped_column(
         JSON, default=list, nullable=False, server_default="[]",
         comment="List of encounterIdentifier UUIDs already sent to FHIR Store"
     )
 
     # Background data hash for RDA-Paciente delta detection
-    background_data_hash = Column(
+    background_data_hash: Mapped[str | None] = mapped_column(
         String(64), nullable=True,
         comment="SHA-256 hash of background data fields (patientInfo, guardianInfo, allergies, etc.)"
     )
 
-    rda_paciente_sent = Column(
+    rda_paciente_sent: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False, server_default="false",
         comment="Whether the RDA-Paciente bundle has been sent at least once"
     )
+
+    fhir_delivery_claimed_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True,
+        comment=(
+            "Set while one /sync sends this patient's RDA bundles, so a concurrent "
+            "/sync does not send them again; expires on its own if that request dies"
+        ),
+    )
+
+    record_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1"),
+        comment=(
+            "Incremented by every /sync write. Clients send the version their copy "
+            "is based on (baseVersion) so an older offline copy is detected."
+        ),
+    )
     
+    patient_info_versions: Mapped[dict[str, int] | None] = mapped_column(
+        JSON, nullable=True,
+        comment=(
+            "record_version at which each group of patientInfo (weight, muac, "
+            "address…) last changed; a copy based on an older version does not "
+            "take it back"
+        ),
+    )
+
     # Audit Metadata
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
-    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
     # Relationships
-    organization = relationship("Organization", back_populates="patients")
+    organization: Mapped["Organization"] = relationship("Organization", back_populates="patients")
 
     # Composite unique constraint — one frontend_patient_id per org
     __table_args__ = (
@@ -165,7 +229,9 @@ class Patient(Base):
     )
 
     def __repr__(self):
-        return f"<Patient(id={self.id}, frontend_id={self.frontend_patient_id}, doc={self.document_type}-{self.document_number}, org={self.organization_id})>"
+        # Internal ids only: a log line that formats a Patient must not carry
+        # the document number.
+        return f"<Patient(id={self.id}, org={self.organization_id})>"
 
 
 class NfcKey(Base):
@@ -185,28 +251,28 @@ class NfcKey(Base):
 
     __tablename__ = "nfc_keys"
 
-    version = Column(
+    version: Mapped[int] = mapped_column(
         Integer, primary_key=True,
         comment="Key version, stamped into the NFC payload header",
     )
-    wrapped_key = Column(
+    wrapped_key: Mapped[str] = mapped_column(
         String, nullable=False,
         comment="Base64 of nonce+ciphertext+tag, sealed under the KEK",
     )
-    kek_id = Column(
+    kek_id: Mapped[str] = mapped_column(
         String, nullable=False,
         comment="Fingerprint of the KEK that sealed this row — not the secret",
     )
-    status = Column(
+    status: Mapped[str] = mapped_column(
         String, nullable=False, server_default="live", index=True,
         comment="'live' (delivered to devices) or 'revoked' (never delivered)",
     )
-    created_at = Column(
+    created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
-    revoked_at = Column(DateTime(timezone=True), nullable=True)
-    revoked_by = Column(String, ForeignKey("users.id"), nullable=True)
-    revoke_reason = Column(String, nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_by: Mapped[str | None] = mapped_column(String, ForeignKey("users.id"), nullable=True)
+    revoke_reason: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class NfcKeyringState(Base):
@@ -220,9 +286,9 @@ class NfcKeyringState(Base):
 
     __tablename__ = "nfc_keyring_state"
 
-    id = Column(Integer, primary_key=True, default=1)
-    current_version = Column(Integer, nullable=False)
-    updated_at = Column(
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    current_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
@@ -238,18 +304,18 @@ class NfcKeyEvent(Base):
 
     __tablename__ = "nfc_key_events"
 
-    id = Column(
+    id: Mapped[str] = mapped_column(
         String, primary_key=True, index=True,
         default=lambda: str(uuid.uuid4()),
     )
-    action = Column(
+    action: Mapped[str] = mapped_column(
         String, nullable=False, index=True,
         comment="'generated', 'rotated', 'revoked' or 'imported'",
     )
-    version = Column(Integer, nullable=False, index=True)
-    actor_id = Column(String, ForeignKey("users.id"), nullable=True)
-    reason = Column(String, nullable=True)
-    at = Column(
+    version: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    actor_id: Mapped[str | None] = mapped_column(String, ForeignKey("users.id"), nullable=True)
+    reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
@@ -258,62 +324,159 @@ class NfcKeyVersionObservation(Base):
     """
     Append-only record of which NFC key version a chip was seen on.
 
-    A chip carries no readable hint of which key encrypted it — the version is
-    only known once a device decrypts it — so this is the only way to learn how
-    far a key rotation has actually drained. Retiring a version makes every
+    A version 0 chip carries no readable hint of which key encrypted it (from
+    version 1 on the version byte is in clear, but only a device reads the chip)
+    so this is the only way to learn how far a key rotation has actually
+    drained. Retiring a version makes every
     chip still on it unreadable offline, and without this table that count is
     unknowable.
 
     **Append-only on purpose.** The device keeps one row per chip (its current
     state); the server keeps every sighting. The gap between consecutive
-    sightings of the same UID is what a retention period has to be sized from,
-    and an upsert here would destroy exactly that.
+    sightings of the same chip is what a retention period has to be sized from,
+    and an upsert here would destroy exactly that. Rows older than
+    ``NFC_KEY_SIGHTING_RETENTION_DAYS`` are deleted.
 
-    ``device_role`` separates bracelets from guardian cards. Both are written
-    with the same keyring, and guardian cards are rewritten less often, so a
-    version cannot be retired safely by counting bracelets alone.
+    ``device_role`` separates patient devices from guardian devices. Both are written
+    with the same keyring, and guardian devices are rewritten less often, so a
+    version cannot be retired safely by counting patient devices alone.
 
-    No patient identifier, no clinical data and no key material is stored here.
+    The chip is stored as ``device_ref``, an HMAC of its UID, never the UID: a
+    UID resolves to its patient through ``/scan``, so with the reporter and the
+    time it would be a trail of who saw which person, and when. No clinical
+    data and no key material is stored here either.
     """
 
     __tablename__ = "nfc_key_version_observations"
 
-    id = Column(
+    id: Mapped[str] = mapped_column(
         String, primary_key=True, index=True,
         default=lambda: str(uuid.uuid4()),
     )
-    device_uid = Column(
-        String, index=True, nullable=False,
-        comment="Hardware tag UID observed — not joined to any patient here",
+    device_ref: Mapped[str] = mapped_column(
+        String(64), index=True, nullable=False,
+        comment="HMAC-SHA256 of the normalized chip UID: no UID is stored",
     )
-    device_role = Column(
+    device_role: Mapped[str] = mapped_column(
         String, nullable=False, server_default="patient",
-        comment="'patient' bracelet or 'guardian' card",
+        comment="'patient' or 'guardian' device",
     )
-    key_version = Column(
+    key_version: Mapped[int] = mapped_column(
         Integer, index=True, nullable=False,
         comment="NFC key version that decrypted this chip",
     )
-    had_header = Column(
+    had_header: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default="false",
         comment="Whether the payload carried a version header (version >= 1)",
     )
-    observed_at = Column(
+    observed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False,
         comment="When the device read the chip (client clock)",
     )
-    reported_at = Column(
+    reported_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False,
         comment="When the server received it — may lag by days for a brigade "
                 "that was offline",
     )
-    reported_by = Column(
+    reported_by: Mapped[str | None] = mapped_column(
         String, ForeignKey("users.id"), index=True, nullable=True,
         comment="User whose device reported the sighting",
     )
-    organization_id = Column(
+    organization_id: Mapped[str | None] = mapped_column(
         String, ForeignKey("organizations.id"), index=True, nullable=True,
         comment="Retained for traceability only, never for access control",
+    )
+
+
+class NfcWriteMetric(Base):
+    """
+    Append-only record of how big each NFC chip write was, against the chip.
+
+    For every chip it writes, the app reports the size of the encrypted payload
+    and of the whole NDEF message, the NDEF capacity the chip reported and, for
+    a guardian copy, how many consultations and vaccines it kept out of how
+    many it would carry on a chip with room for everything (at most three of
+    each). A new payload format has to be sized from these
+    numbers: how close writes come to each chip's capacity, and how often the
+    guardian copy is trimmed to fit, can only be measured in the field.
+
+    **Append-only on purpose**, and not de-duplicated: every write is a sample,
+    and two equal writes are two samples. Rows older than
+    ``NFC_WRITE_METRIC_RETENTION_DAYS`` are deleted.
+
+    No chip UID, no patient id and no clinical content: there is no column for
+    them. The consultation and vaccine counts say how much history a copy
+    carried, not what it said. The reporter and the time remain, as in
+    :class:`NfcKeyVersionObservation`, which is why rows do not outlive the
+    retention period.
+    """
+
+    __tablename__ = "nfc_write_metrics"
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, index=True,
+        default=lambda: str(uuid.uuid4()),
+    )
+    device_role: Mapped[str] = mapped_column(
+        String, nullable=False, server_default="patient",
+        comment="'patient' or 'guardian' device",
+    )
+    payload_format: Mapped[int] = mapped_column(
+        Integer, nullable=False,
+        comment="Payload format written: 1 = CBOR + DEFLATE + AES-GCM, 2 = v2",
+    )
+    key_version: Mapped[int] = mapped_column(
+        Integer, nullable=False,
+        comment="NFC key version the payload was encrypted with",
+    )
+    payload_bytes: Mapped[int] = mapped_column(
+        Integer, nullable=False,
+        comment="Encrypted payload, in bytes",
+    )
+    message_bytes: Mapped[int] = mapped_column(
+        Integer, nullable=False,
+        comment="Whole NDEF message written, in bytes",
+    )
+    chip_capacity: Mapped[int] = mapped_column(
+        Integer, nullable=False,
+        comment="NDEF capacity the chip reported, in bytes",
+    )
+    consultations_kept: Mapped[int | None] = mapped_column(
+        Integer, nullable=True,
+        comment="Guardian copy: consultations written to the chip; NULL if not reported",
+    )
+    consultations_total: Mapped[int | None] = mapped_column(
+        Integer, nullable=True,
+        comment="Guardian copy: consultations it carries with room for all (max 3); NULL if not reported",
+    )
+    vaccines_kept: Mapped[int | None] = mapped_column(
+        Integer, nullable=True,
+        comment="Guardian copy: vaccines written to the chip; NULL if not reported",
+    )
+    vaccines_total: Mapped[int | None] = mapped_column(
+        Integer, nullable=True,
+        comment="Guardian copy: vaccines it carries with room for all (max 3); NULL if not reported",
+    )
+    written_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False,
+        comment="When the device wrote the chip (client clock)",
+    )
+    app_version: Mapped[str] = mapped_column(
+        String(64), nullable=False, server_default="none",
+        comment="X-App-Version of the reporting build: 'none' if absent, 'invalid' if malformed",
+    )
+    reported_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True,
+        comment="When the server received it — may lag by days for a brigade "
+                "that was offline",
+    )
+    reported_by: Mapped[str | None] = mapped_column(
+        String, ForeignKey("users.id"), index=True, nullable=True,
+        comment="User whose device reported the write",
+    )
+    organization_id: Mapped[str | None] = mapped_column(
+        String, ForeignKey("organizations.id"), index=True, nullable=True,
+        comment="Organization of the reporting user; an org admin's summary is limited to it",
     )
 
 
@@ -321,16 +484,16 @@ class RetiredDeviceUid(Base):
     """
     Append-only ledger of NFC device UIDs retired from a patient record.
 
-    When a lost, damaged or replaced bracelet (patient) or card (guardian) is
+    When a lost, damaged or replaced patient device or guardian device is
     re-labeled, the record keeps a single UID per device (updated in place — no
     duplicate patient record is ever created). The previous UID is recorded here
     so that:
 
-      - a later scan of the retired bracelet can be answered distinctly
+      - a later scan of the retired patient device can be answered distinctly
         ("this tag was retired and no longer belongs to HWB") instead of the
         generic 404 that looks like a blank or unknown chip, and
       - there is an auditable trail of which UID belonged to which patient, in
-        which role (patient bracelet vs guardian card), when it was retired, by
+        which role (patient device vs guardian device), when it was retired, by
         whom, and why.
 
     Rows are never updated or deleted — one row per retirement event. ``device_uid``
@@ -338,37 +501,37 @@ class RetiredDeviceUid(Base):
     """
     __tablename__ = "retired_device_uids"
 
-    id = Column(
+    id: Mapped[str] = mapped_column(
         String, primary_key=True, index=True,
         default=lambda: str(uuid.uuid4()),
     )
-    device_uid = Column(
+    device_uid: Mapped[str] = mapped_column(
         String, index=True, nullable=False,
         comment="The retired hardware tag UID — no longer bound to any patient",
     )
-    patient_id = Column(
+    patient_id: Mapped[str] = mapped_column(
         String, ForeignKey("patients.id"), index=True, nullable=False,
         comment="Patient whose record this UID was retired from",
     )
-    reason = Column(
+    reason: Mapped[str] = mapped_column(
         String, nullable=False,
         comment="Why the UID was retired — 'lost', 'damaged' or 'replaced'",
     )
-    device_role = Column(
+    device_role: Mapped[str] = mapped_column(
         String, nullable=False, server_default="patient",
-        comment="Which device was retired — 'patient' bracelet or 'guardian' card",
+        comment="Which device was retired — 'patient' or 'guardian' device",
     )
-    retired_at = Column(
+    retired_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False,
     )
-    retired_by = Column(
+    retired_by: Mapped[str | None] = mapped_column(
         String, nullable=True,
         comment="User id that performed the retirement, when known",
     )
 
     def __repr__(self):
         return (
-            f"<RetiredDeviceUid(device_uid={self.device_uid}, "
+            f"<RetiredDeviceUid(id={self.id}, "
             f"patient_id={self.patient_id}, role={self.device_role}, "
             f"reason={self.reason})>"
         )
@@ -385,16 +548,44 @@ class RevokedToken(Base):
     """
     __tablename__ = "revoked_tokens"
 
-    jti = Column(
+    jti: Mapped[str] = mapped_column(
         String, primary_key=True,
         comment="JWT ID claim from the revoked token"
     )
-    revoked_at = Column(
+    revoked_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False,
     )
-    expires_at = Column(
+    expires_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False,
         comment="Original token expiry — safe to delete row after this time"
+    )
+    replaced_by_jti: Mapped[str | None] = mapped_column(
+        String, nullable=True,
+        comment=(
+            "For a rotated refresh token, the refresh token issued in its place. "
+            "Lets a retry after a lost response get through without being taken "
+            "for theft. NULL for tokens revoked by logout."
+        ),
+    )
+
+
+class LoginFailure(Base):
+    """
+    Failed sign-ins per account, shared by every instance (see
+    app/services/login_throttle.py). One row per account with recent failures.
+    """
+    __tablename__ = "login_failures"
+
+    key: Mapped[str] = mapped_column(
+        String(64), primary_key=True,
+        comment="HMAC-SHA256 of the normalized email: no email is stored",
+    )
+    failures: Mapped[int] = mapped_column(Integer, nullable=False, comment="Failures in the current streak")
+    first_failure_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_failure_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    blocked_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True,
+        comment="Sign-in is paused for this account until then",
     )
 
 
@@ -405,10 +596,10 @@ class EmergencyAccessLog(Base):
     offline emergency path in the mobile app.
 
     The app records each access locally and syncs the pending entries here so
-    there is a tamper-evident central trail. It is the natural compensating
-    control for /search access to minors' records (which by design does not
-    require the guardian second factor): it leaves a record of who accessed
-    what, when, and why.
+    there is a central trail. ``user_id`` is what the device declares;
+    ``uploaded_by`` is the authenticated user whose session synced the entry.
+    Online reads (/scan, /search) are recorded server-side in
+    ``patient_access_log`` instead.
 
     Idempotency: the client generates a stable ``client_event_id`` (UUID) per
     entry. The local queue may retry, so re-sending the same entry is a no-op —
@@ -418,45 +609,115 @@ class EmergencyAccessLog(Base):
     """
     __tablename__ = "emergency_access_log"
 
-    id = Column(
+    id: Mapped[str] = mapped_column(
         String, primary_key=True, index=True,
         default=lambda: str(uuid.uuid4()),
     )
-    client_event_id = Column(
+    client_event_id: Mapped[str] = mapped_column(
         String, unique=True, index=True, nullable=False,
         comment="Client-generated UUID — idempotency/dedup key across retries",
     )
-    patient_uid = Column(
+    patient_uid: Mapped[str] = mapped_column(
         String, index=True, nullable=False,
         comment="Hardware UID of the record that was accessed",
     )
-    patient_name = Column(
+    patient_name: Mapped[str | None] = mapped_column(
         String, nullable=True,
-        comment="Patient name as reported by the client (decrypted before sync)",
+        comment=(
+            "No longer written (the UID identifies the record); kept for entries "
+            "synced before September 2026"
+        ),
     )
-    user_id = Column(
+    user_id: Mapped[str | None] = mapped_column(
         String, nullable=True,
         comment="Acting user reported by the client (the break-glass actor)",
     )
-    organization_id = Column(
+    uploaded_by: Mapped[str | None] = mapped_column(
+        String, ForeignKey("users.id"), nullable=True, index=True,
+        comment=(
+            "Authenticated user whose session synced the entry. user_id is what "
+            "the device declares; this is what the server verified. Null only "
+            "for entries synced before the column existed."
+        ),
+    )
+    organization_id: Mapped[str] = mapped_column(
         String, ForeignKey("organizations.id"), nullable=False,
         comment="Organization of the authenticated caller that synced the entry",
     )
-    reason = Column(
+    reason: Mapped[str] = mapped_column(
         String, nullable=False,
         comment="Why the emergency access happened (e.g. guardian_absent_offline)",
     )
-    occurred_at = Column(
+    occurred_at: Mapped[str] = mapped_column(
         String, nullable=False,
         comment="Timestamp as reported by the client (ISO 8601; may be naive local time)",
     )
-    received_at = Column(
+    received_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False,
         comment="Server receipt time — the defensible audit timestamp",
     )
 
     def __repr__(self):
         return (
-            f"<EmergencyAccessLog(client_event_id={self.client_event_id}, "
-            f"patient_uid={self.patient_uid}, reason={self.reason})>"
+            f"<EmergencyAccessLog(id={self.id}, "
+            f"client_event_id={self.client_event_id}, reason={self.reason})>"
         )
+
+
+class PatientAccessLog(Base):
+    """
+    Append-only ledger of who opened or changed which patient record.
+
+    Patients are global: any doctor, nurse or org admin can read any record,
+    and /search returns a minor's record without the guardian's second factor.
+    Every successful /scan, /search and /sync writes one row here, with the
+    authenticated actor (never a client-declared one) and the server's clock,
+    so "who saw this child's record, when, how" has an answer.
+
+    Rows are never updated or deleted.
+    """
+    __tablename__ = "patient_access_log"
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, index=True,
+        default=lambda: str(uuid.uuid4()),
+    )
+    patient_id: Mapped[str] = mapped_column(
+        String, ForeignKey("patients.id"), nullable=False, index=True,
+        comment="Server id of the patient whose record was accessed",
+    )
+    actor_id: Mapped[str] = mapped_column(
+        String, ForeignKey("users.id"), nullable=False, index=True,
+        comment="Authenticated user who made the request",
+    )
+    organization_id: Mapped[str] = mapped_column(
+        String, ForeignKey("organizations.id"), nullable=False, index=True,
+        comment="Organization of the actor at the time of the access",
+    )
+    channel: Mapped[str] = mapped_column(
+        String, nullable=False,
+        comment="'scan' (patient device), 'search' (identity lookup) or 'sync' (write)",
+    )
+    guardian_factor: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false"),
+        comment="Whether the guardian device was presented and matched",
+    )
+    reason: Mapped[str | None] = mapped_column(
+        String, nullable=True,
+        comment="Reason given by the caller, when the channel accepts one",
+    )
+    accessed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True,
+        # Set by the app (microseconds everywhere, so "newest first" is exact);
+        # the database default covers rows written by anything else.
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+        comment="Server time of the access",
+    )
+
+    def __repr__(self):
+        return (
+            f"<PatientAccessLog(patient_id={self.patient_id}, "
+            f"actor_id={self.actor_id}, channel={self.channel})>"
+        )
+

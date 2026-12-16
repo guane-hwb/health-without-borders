@@ -42,6 +42,7 @@ def clean_keyring_state(monkeypatch):
     monkeypatch.setattr(settings, "NFC_MASTER_KEY", MASTER)
     monkeypatch.setattr(settings, "NFC_CURRENT_KEY_VERSION", 0)
     monkeypatch.setattr(settings, "NFC_KEK", "")
+    monkeypatch.setattr(settings, "NFC_BOOTSTRAP_IMPORT", False)
     nfc_key_service.invalidate_cache()
     yield
     nfc_key_service.invalidate_cache()
@@ -96,8 +97,10 @@ def doctor(client: TestClient, db_session):
 def with_kek(monkeypatch, db_session):
     """A configured KEK with version 0 imported, as a live deployment would be."""
     monkeypatch.setattr(settings, "NFC_KEK", KEK)
+    monkeypatch.setattr(settings, "NFC_BOOTSTRAP_IMPORT", True)
     nfc_key_service.invalidate_cache()
     nfc_key_service.ensure_initialised(db_session)
+    monkeypatch.setattr(settings, "NFC_BOOTSTRAP_IMPORT", False)
     return KEK
 
 
@@ -475,6 +478,7 @@ class TestRingEdgeCases:
     ):
         monkeypatch.setattr(settings, "NFC_KEK", KEK)
         monkeypatch.setattr(settings, "NFC_MASTER_KEY", "not-hex-at-all")
+        monkeypatch.setattr(settings, "NFC_BOOTSTRAP_IMPORT", True)
         nfc_key_service.invalidate_cache()
 
         nfc_key_service.ensure_initialised(db_session)
@@ -500,11 +504,24 @@ class TestStartupPreparation:
 
     def test_imports_and_validates_with_a_kek(self, monkeypatch, db_session):
         monkeypatch.setattr(settings, "NFC_KEK", KEK)
+        monkeypatch.setattr(settings, "NFC_BOOTSTRAP_IMPORT", True)
         nfc_key_service.invalidate_cache()
 
         prepare_nfc_keyring(db_session)
 
         assert db_session.query(NfcKey).count() == 1
+
+    def test_an_empty_table_without_the_bootstrap_flag_refuses_to_start(
+        self, monkeypatch, db_session
+    ):
+        # A restore from a backup older than the KEK looks exactly like this.
+        monkeypatch.setattr(settings, "NFC_KEK", KEK)
+        nfc_key_service.invalidate_cache()
+
+        with pytest.raises(RuntimeError, match="NFC_BOOTSTRAP_IMPORT=true"):
+            prepare_nfc_keyring(db_session)
+
+        assert db_session.query(NfcKey).count() == 0
 
     def test_a_wrong_kek_refuses_to_start(self, with_kek, monkeypatch, db_session):
         # Rows were wrapped under KEK; start with a different one.
@@ -580,7 +597,7 @@ def test_a_concurrent_change_during_revocation_is_reported(
             db_session, version=0, actor_id=None, reason="x"
         )
 
-def test_lifespan_runs_without_a_kek(db_session):
+def test_lifespan_runs_without_a_kek(db_session, monkeypatch):
     """
     The app must boot with no KEK configured, which is how every environment
     starts out — merging this feature changes nothing until it is enabled.
@@ -588,6 +605,9 @@ def test_lifespan_runs_without_a_kek(db_session):
     from fastapi.testclient import TestClient
 
     from app.main import app
+
+    # Explicit, so the real lifespan runs here regardless of the local .env.
+    monkeypatch.setattr(settings, "NFC_KEK", "")
 
     with TestClient(app) as c:
         assert c.get("/api/v1/patients/nonexistent-route").status_code == 404
@@ -871,3 +891,194 @@ class TestRotationFailureModes:
         nfc_key_service.invalidate_cache()
 
         assert nfc_key_service.maybe_auto_rotate(db_session) is None
+
+
+# ---------------------------------------------------------------------------
+# KEK mode never falls back to the environment
+# (audit be-v2-respaldo-anillo-entorno-entrega-llave-revocada, poc13)
+# ---------------------------------------------------------------------------
+
+
+def _revoke_v0_after_rotating(db_session):
+    nfc_key_service.rotate_to_new_version(db_session, actor_id=None, reason="rotate")
+    nfc_key_service.revoke_version(db_session, 0, actor_id=None, reason="leaked")
+
+
+def _empty_the_keyring_tables(db_session):
+    """What a mistaken DELETE leaves: no key rows, no pointer, the event log intact."""
+    db_session.query(NfcKey).delete()
+    db_session.query(NfcKeyringState).delete()
+    db_session.commit()
+    nfc_key_service.invalidate_cache()
+
+
+class TestBootstrapImport:
+    """N4: a revoked version 0 must never come back through the empty-table import."""
+
+    @pytest.mark.parametrize("bootstrap", [False, True])
+    def test_a_table_emptied_after_a_revocation_does_not_import_v0(
+        self, with_kek, db_session, monkeypatch, bootstrap
+    ):
+        _revoke_v0_after_rotating(db_session)
+        _empty_the_keyring_tables(db_session)
+        monkeypatch.setattr(settings, "NFC_BOOTSTRAP_IMPORT", bootstrap)
+
+        with pytest.raises(RuntimeError, match="event log"):
+            prepare_nfc_keyring(db_session)
+
+        assert db_session.query(NfcKey).count() == 0
+        assert db_session.query(NfcKeyringState).count() == 0
+
+    def test_the_flag_left_on_an_initialised_ring_only_warns(
+        self, with_kek, db_session, monkeypatch
+    ):
+        from unittest.mock import patch
+
+        monkeypatch.setattr(settings, "NFC_BOOTSTRAP_IMPORT", True)
+
+        with patch.object(nfc_key_service.logger, "warning") as warning:
+            nfc_key_service.ensure_initialised(db_session)
+
+        assert "NFC_BOOTSTRAP_IMPORT is set" in warning.call_args.args[0]
+        assert db_session.query(NfcKey).count() == 1
+
+    def test_an_initialised_ring_starts_without_the_master_key(
+        self, with_kek, db_session, monkeypatch
+    ):
+        # The pilot once NFC_MASTER_KEY is no longer mounted (N2).
+        monkeypatch.setattr(settings, "NFC_MASTER_KEY", "")
+        nfc_key_service.invalidate_cache()
+
+        prepare_nfc_keyring(db_session)
+
+        assert settings.nfc_keyring_errors() == []
+        assert nfc_key_service.load_keyring(db_session)["current"] == 0
+
+
+def _failing_load(db):
+    raise RuntimeError("database unavailable")
+
+
+class TestKekModeFallback:
+    def test_an_old_ring_is_not_served_during_an_outage(
+        self, with_kek, db_session, monkeypatch
+    ):
+        """N10: another instance may have revoked a version since this one read the ring."""
+        security.nfc_key_claims(role=UserRole.doctor, db=db_session)  # warms the cache
+        monkeypatch.setattr(
+            nfc_key_service, "_cached_at",
+            nfc_key_service._cached_at - nfc_key_service._FALLBACK_MAX_AGE_SECONDS - 1,
+        )
+        monkeypatch.setattr(nfc_key_service, "load_keyring", _failing_load)
+
+        claims = security.nfc_key_claims(role=UserRole.doctor, db=db_session)
+
+        assert claims["nfc_keyring"] is None
+
+    def test_db_failure_serves_the_last_ring_read(self, with_kek, db_session, monkeypatch):
+        _revoke_v0_after_rotating(db_session)
+        warm = security.nfc_key_claims(role=UserRole.doctor, db=db_session)
+        assert warm["nfc_key_version"] == 1
+
+        monkeypatch.setattr(nfc_key_service, "load_keyring", _failing_load)
+        claims = security.nfc_key_claims(role=UserRole.doctor, db=db_session)
+
+        assert claims == warm
+        assert "0" not in claims["nfc_keyring"]
+
+    def test_db_failure_with_nothing_cached_serves_no_keys(
+        self, with_kek, db_session, monkeypatch
+    ):
+        """poc13: the revoked v0 from NFC_MASTER_KEY came back as the whole ring."""
+        _revoke_v0_after_rotating(db_session)
+        nfc_key_service.invalidate_cache()
+        monkeypatch.setattr(nfc_key_service, "load_keyring", _failing_load)
+
+        claims = security.nfc_key_claims(role=UserRole.doctor, db=db_session)
+
+        # No keys at all: the app keeps the ring it already holds.
+        assert claims == {
+            "nfc_encryption_key": None, "nfc_key_version": None, "nfc_keyring": None,
+        }
+
+    def test_without_a_session_kek_mode_does_not_use_the_environment(self, with_kek):
+        nfc_key_service.invalidate_cache()
+
+        claims = security.nfc_key_claims(role=UserRole.doctor, db=None)
+
+        assert claims["nfc_keyring"] is None
+
+    def test_without_a_kek_the_environment_is_still_the_source(self):
+        claims = security.nfc_key_claims(role=UserRole.doctor, db=None)
+
+        assert claims["nfc_keyring"] == {"0": MASTER}
+
+
+def test_revoking_current_version_255_is_refused(with_kek, db_session):
+    wrapper = nfc_key_service.kek_wrapper()
+    nfc_key_service._insert_key(db_session, wrapper, version=255, material=generate_key())
+    state = db_session.query(NfcKeyringState).filter(NfcKeyringState.id == 1).one()
+    state.current_version = 255
+    db_session.commit()
+
+    with pytest.raises(ValueError, match="highest the one-byte payload header"):
+        nfc_key_service.revoke_version(db_session, 255, actor_id=None, reason="leaked")
+
+    assert db_session.query(NfcKey).filter(NfcKey.version == 255).one().status == "live"
+    assert db_session.query(NfcKey).filter(NfcKey.version == 256).first() is None
+
+
+def test_kek_mode_warns_about_ignored_environment_versions(
+    monkeypatch, db_session
+):
+    from unittest.mock import patch
+
+    from app.core import nfc_startup
+
+    monkeypatch.setattr(settings, "NFC_KEK", KEK)
+    monkeypatch.setattr(settings, "NFC_BOOTSTRAP_IMPORT", True)
+    monkeypatch.setenv("NFC_KEY_V3", "22" * 32)
+    nfc_key_service.invalidate_cache()
+
+    with patch.object(nfc_startup.logger, "warning") as warning:
+        prepare_nfc_keyring(db_session)
+
+    assert "are ignored" in warning.call_args.args[0]
+    assert warning.call_args.args[1] == "3"
+
+
+def test_sightings_of_a_revoked_version_still_count(with_kek, db_session):
+    """N11: unknown versions are dropped, but a revoked one is what a retirement strands."""
+    from app.services.nfc_key_version_service import _known_key_versions
+
+    _revoke_v0_after_rotating(db_session)
+
+    assert _known_key_versions(db_session) == {0, 1}
+
+
+def test_revocation_leaves_a_pointer_another_instance_already_moved(
+    with_kek, db_session, monkeypatch
+):
+    """
+    The pointer only advances if it still names the revoked version: when
+    another instance moved it first, that move stands and no "rotated"
+    event is logged for this one.
+    """
+    insert_key = nfc_key_service._insert_key
+
+    def _insert_and_lose_the_race(db, wrapper, *, version, material):
+        insert_key(db, wrapper, version=version, material=material)
+        db.query(NfcKeyringState).filter(NfcKeyringState.id == 1).update(
+            {"current_version": 7}, synchronize_session=False
+        )
+
+    monkeypatch.setattr(nfc_key_service, "_insert_key", _insert_and_lose_the_race)
+
+    summary = nfc_key_service.revoke_version(db_session, 0, actor_id=None, reason="leaked")
+
+    assert summary["was_current"] is True
+    state = db_session.query(NfcKeyringState).filter(NfcKeyringState.id == 1).one()
+    assert state.current_version == 7
+    actions = [e.action for e in db_session.query(NfcKeyEvent).all()]
+    assert "revoked" in actions and "generated" in actions
+    assert "rotated" not in actions

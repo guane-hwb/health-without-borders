@@ -120,7 +120,7 @@ class TestFragmentValidation:
     def test_invalid_format_rejected(self):
         assert self.svc.validate_icd10("ZZZZZ") is False
         assert self.svc.validate_icd10("123") is False
-        assert self.svc.validate_icd10("A09.9") is False  # Dot not allowed
+        assert self.svc.validate_icd10("A09.9") is True  # dots are normalised away
 
     def test_display_from_fragment(self):
         assert self.svc.get_icd10_display("A099") is not None
@@ -139,6 +139,9 @@ class TestICD11:
         ):
             self.svc.load()
 
+    def test_counts_loaded_codes(self):
+        assert self.svc.icd11_count == 1
+
     def test_null_passes(self):
         assert self.svc.validate_icd11(None) is True
         assert self.svc.validate_icd11("") is True
@@ -155,6 +158,7 @@ class TestICD11:
 class TestNoFilesLoaded:
     def test_format_validation_still_works(self, tmp_path):
         svc = TerminologyService()
+        assert svc.is_loaded is False
         with (
             patch("app.services.terminology.ICD10_FILE", tmp_path / "nope.json"),
             patch("app.services.terminology.ICD11_FILE", tmp_path / "nope.json"),
@@ -164,6 +168,8 @@ class TestNoFilesLoaded:
         assert svc.validate_icd10("A099") is True   # Valid format
         assert svc.validate_icd10("ZZZZZ") is False  # Invalid format
         assert svc.icd10_count == 0
+        assert svc.icd11_count == 0
+        assert svc.is_loaded is True
 
 class TestTerminologyEdgeCases:
     """Cover error handling and display methods."""
