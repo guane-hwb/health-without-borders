@@ -1,6 +1,6 @@
 # Platform Independence (DPG indicator 4)
 
-**Status on 2026-12-01: partial.** No closed component is needed to install and run HWB:
+**Status on 2026-12-15: met (self-assessment).** No closed component is needed to install and run HWB:
 
 - The Google Cloud Healthcare API FHIR store has a working open alternative: any FHIR R4 server,
   tested in CI against HAPI FHIR.
@@ -11,9 +11,14 @@
 - The rest of the stack is open source, and the Google Cloud hosting services can be replaced
   without changing code.
 
-What keeps it partial: HWB ships no backend for an open model. The included ones are Gemini (Vertex
-AI, closed, the default of the deployed service) and `noop`. Without a model, the diagnoses of new
-visits become R69, and the app has no screen to pick an ICD code by hand.
+The LLM is optional. With `LLM_BACKEND=noop` the service runs without any model: health workers
+register patients, record visits and vaccines, write the patient device and the guardian device, and
+the backend builds the RDA bundles and the statistics. The clinical notes and the descriptions of
+chronic conditions and family history are stored as the health worker wrote them; only the ICD code
+of a new diagnosis is the honest fallback R69 ("unknown cause") instead of a suggested one. The
+included backends are Gemini (Vertex AI, closed, the default of the deployed service) and `noop`;
+HWB does not ship a backend for an open model, and the app has no screen to pick an ICD code by
+hand.
 
 The [DPG Standard](https://github.com/DPGAlliance/DPG-Standard/blob/main/standard.md) asks
 solutions with mandatory closed dependencies to show "functional, open alternatives that can be used
@@ -22,9 +27,10 @@ without significant changes to the core product". The
 asks for a list of core dependencies, the open alternative to each closed one, and a dependency
 graph (SBOM).
 
-For the LLM, HWB's position is that a new backend module is an extension, not a significant change
-to the core product, and that open-weights models able to do the task exist. Whether that is enough
-is for the DPGA reviewer to decide.
+For the LLM, HWB's position is that it is not a mandatory dependency: the core product works without
+it (`noop`), and a model, open-weights included, is added as an extension, a new backend module,
+not as a significant change to the core product. Whether that is enough is for the DPGA reviewer to
+decide.
 
 ## Core dependencies
 
