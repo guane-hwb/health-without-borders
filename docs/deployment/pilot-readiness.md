@@ -77,7 +77,7 @@ Before going live with real patients, validate the full pipeline with synthetic 
 4. Sync the patient to the backend.
 5. Verify in the backend logs or FHIR Store that:
    - Two FHIR bundles were generated (RDA-Paciente + RDA-Consulta).
-   - ICD-10/11 codes were assigned by the LLM and validated against the Vulcano catalog. A diagnosis coded `R69` with `ai_fallback` means the LLM call failed: the log line `Error … with Gemini: ClientError code=403 status=PERMISSION_DENIED` gives the cause (that one: the project's billing is not in good standing). Do not go live while every visit falls back to `R69`.
+   - ICD-10/11 codes were assigned by the LLM and validated against the WHO ICD catalogs. A diagnosis coded `R69` with `ai_fallback` means the LLM call failed: the log line `Error … with Gemini: ClientError code=403 status=PERMISSION_DENIED` gives the cause (that one: the project's billing is not in good standing). Do not go live while every visit falls back to `R69`.
    - The bundles were accepted by the FHIR Store (`fhir_status: "success"`). The store checks base FHIR R4 only, not the RDA profiles; profile conformance is checked in CI (§ 5).
 
 ### 4.2. NFC round-trip test
@@ -115,7 +115,7 @@ The system generates FHIR R4 RDA bundles for the [RDA implementation guide 1.0.3
 | RDA-Consulta has 9 sections | Inspect bundle: payer, demographics, incapacity, diagnoses, allergies, risk factors, prescriptions, orders (emptyReason), documents (emptyReason). |
 | Bundles conform to the RDA profiles | The CI job «RDA profiles (HL7 validator)» is green on the deployed commit ([FHIR RDA Architecture § 5.1](../architecture/fhir-rda.md#51-profile-validation-in-ci)). The FHIR Store itself checks base R4 only. |
 | Bundle passes GCP FHIR Store | Sync a patient and confirm `fhir_status: "success"` in the response. |
-| ICD-10 codes are valid | Check application logs for `"ICD-10 code ... not found in Vulcano catalog"` warnings. Any such warning means the LLM generated an invalid code that was replaced with R69. Occasional R69 fallbacks are acceptable; frequent ones indicate a prompt or catalog issue. |
+| ICD-10 codes are valid | Check application logs for warnings that end in `LLM ICD-10 code not in the catalog`. Each one means the LLM returned a code outside the catalog and the diagnosis or background item became R69. Occasional R69 fallbacks are acceptable; frequent ones indicate a prompt or catalog issue. An ICD-11 code outside the catalog is dropped, with a warning that ends in `— stripping`. |
 | ICD-10 codes use no-dot format | Inspect a few generated codes in the bundle — they should be in the format `A099`, not `A09.9`. |
 | References resolve | No `#id` references remain in the stored bundle (the system rewrites them to `urn:uuid`). |
 
@@ -147,7 +147,7 @@ Once the pilot is live, monitor these operational metrics:
 | FHIR bundle failures | Application logs: `jsonPayload.message:"Patient sync FHIR warning"` | Any occurrence |
 | Database connections | Cloud SQL → Metrics → Active connections | > 80% of max |
 | LLM coding failures | Application logs: `jsonPayload.logger:"app.services.llm"` and `severity>=WARNING` | Any occurrence |
-| ICD validation fallbacks | Application logs: `jsonPayload.message:"not found in Vulcano catalog"` | > 10% of syncs |
+| ICD validation fallbacks | Application logs: `jsonPayload.message:"LLM ICD-10 code not in the catalog"` | > 10% of syncs |
 
 Application log lines carry their `severity` (since 2026-11), so a log-based alert in Cloud Monitoring can watch `severity>=ERROR` for the service: unhandled errors, failed startups and FHIR delivery errors. The alerts themselves are not created yet.
 
