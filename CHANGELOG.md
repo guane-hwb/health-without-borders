@@ -26,8 +26,8 @@ First tagged release. It brings to `main` the work merged into `develop` since 2
 - `NFC_MASTER_KEY` is imported only on a first start with `NFC_BOOTSTRAP_IMPORT=true` (#75).
 - The NFC keyring is no longer sent to `org_admin` users (#77), to accounts on a temporary password
   (#87) or to browsers (#88).
-- An account on a temporary password can only change it; other routes answer `403` with the code
-  `password_change_required` (#92).
+- An account on a temporary password reaches only its own profile, the password change, refresh and
+  logout; every other route answers `403` with the code `password_change_required` (#92).
 - In the statistics, counts from 1 to 4 come back as `null` (#122).
 - In the RDA, every visit diagnosis is sent as `confirmed` and the guardians are no longer sent
   (#121).

@@ -1,6 +1,6 @@
-# FHIR RDA Architecture — Resolution 1888/2025 Compliance
+# FHIR RDA Architecture — Resolution 1888/2025
 
-This document describes the FHIR R4 interoperability layer that generates **Resumen Digital de Atención en Salud (RDA)** bundles in compliance with Colombia's Resolution 1888 of 2025, which mandates the Interoperabilidad de la Historia Clínica Electrónica (IHCE).
+This document describes the FHIR R4 interoperability layer that generates **Resumen Digital de Atención en Salud (RDA)** bundles following Colombia's Resolution 1888 of 2025, which mandates the Interoperabilidad de la Historia Clínica Electrónica (IHCE). The bundles do not meet every rule of the guide's profiles yet: § 5.1 lists the known errors.
 
 Implementation Guide: [vulcano.ihcecol.gov.co/guia](https://vulcano.ihcecol.gov.co/guia/)
 
