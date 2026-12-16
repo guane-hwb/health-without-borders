@@ -4,7 +4,7 @@
 
 | Version                     | Supported          |
 | --------------------------- | ------------------ |
-| `develop` / latest release (0.x) | :white_check_mark: |
+| Latest release (1.x) and `develop` | :white_check_mark: |
 
 ## Reporting a Vulnerability
 

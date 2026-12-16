@@ -1,6 +1,6 @@
 [project]
 name = "health-without-borders"
-version = "0.1.0"
+version = "1.0.0"
 description = "Interoperable medical records platform for migrant children"
 readme = "README.md"
 requires-python = ">=3.11"

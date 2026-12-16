@@ -1,7 +1,8 @@
 # Health Without Borders - Backend
 
 ![Python Version](https://img.shields.io/badge/python-3.11-blue.svg)
-![FastAPI](https://img.shields.io/badge/FastAPI-0.128.0-009688.svg)
+[![Release](https://img.shields.io/github/v/release/guane-hwb/health-without-borders)](https://github.com/guane-hwb/health-without-borders/releases)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688.svg)
 ![Docker](https://img.shields.io/badge/Docker-Available-2496ED.svg)
 ![GCP](https://img.shields.io/badge/Google_Cloud-Run-4285F4.svg)
 ![License](https://img.shields.io/badge/license-MIT-green)
@@ -133,7 +134,7 @@ The interactive API will be available at: **http://localhost:8000/docs**
 uv run pytest --cov=app --cov-report=term-missing
 ```
 
-The project maintains **100 % line coverage**, enforced on every PR by the CI pipeline. CI also runs the PostgreSQL integration suite (`tests/integration`), checks that the migrations match the models (`alembic check`) and audits production dependencies (`pip-audit`). See [Local Setup Guide](docs/development/setup.md#test-suites).
+The project maintains **100 % line and branch coverage**, enforced on every PR by the CI pipeline. CI also runs the PostgreSQL integration suite (`tests/integration`), checks that the migrations match the models (`alembic check`) and audits production dependencies (`pip-audit`). See [Local Setup Guide](docs/development/setup.md#test-suites).
 
 ---
 
@@ -147,6 +148,12 @@ Questions, ideas, or feedback? Join the conversation in our public
 - **Ideas** — propose features and improvements
 
 Please review our [Code of Conduct](CODE_OF_CONDUCT.md) and [CONTRIBUTING.md](CONTRIBUTING.md) before participating.
+
+---
+
+## Releases
+
+`main` holds the latest release and `develop` the work in progress. What each version brings is in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 

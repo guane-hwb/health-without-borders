@@ -122,7 +122,7 @@ To maintain code quality and stability, all contributors must follow this workfl
 
 ### Step 1: Branch Naming Convention
 
-Create a new branch from `main` using the following prefixes:
+Create a new branch from `develop` using the following prefixes:
 
 * `feat/` for new features (e.g., `feat/llm-icd11-mapping`)
 * `fix/` for bug fixes (e.g., `fix/jwt-expiration`)
@@ -144,10 +144,18 @@ Before pushing your branch, you must ensure:
 
 ### Step 4: Code Review, Merge and CI/CD
 
-* **Continuous Integration (CI):** Primary quality gates run in **Google Cloud Build** (PR trigger + deploy trigger). GitHub Actions CI workflow is kept as manual backup.
+* **Continuous Integration (CI):** GitHub Actions checks every pull request (`.github/workflows/ci.yml`). Cloud Build runs lint, type checks and tests again before each deploy from `develop`.
 * **Peer Review:** At least one core maintainer must review and approve the PR.
 * **Merge to Develop:** Once approved and all checks pass, the maintainer will squash and merge the PR into `develop`. This action automatically triggers the continuous deployment pipeline to our staging environment on Google Cloud Run.
-* **Production Releases:** Periodically, the `develop` branch will be merged into the `main` branch to create stable production releases.
+
+### Step 5: Releases
+
+`main` holds the latest release: it is what visitors of the repository see. Merging to `main` publishes the documentation site and deploys nothing. Publish a release when the app needs a change of the backend, when a security fix reaches `develop`, or at least once a month if there are changes.
+
+1. Open a pull request to `develop` with the new version in `pyproject.toml`, `uv.lock` (`uv lock`), `app/main.py` and a section in [CHANGELOG.md](https://github.com/guane-hwb/health-without-borders/blob/develop/CHANGELOG.md). A test checks that they match. If `main` has commits that `develop` does not, merge `main` into that branch too.
+2. Merge it with a merge commit, not a squash, and wait for the deploy to finish.
+3. Open a pull request from `develop` to `main` and merge it with a merge commit once CI is green.
+4. Create the tag `vX.Y.Z` on that merge commit, with a GitHub release whose notes are the section of the changelog.
 
 ---
 
