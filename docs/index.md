@@ -11,7 +11,7 @@ Source code: [github.com/guane-hwb/health-without-borders](https://github.com/gu
 ## Key Features
 
 - **FHIR R4 Interoperability:** Generates RDA (Resumen Digital de Atención en Salud) bundles following Colombia's Resolution 1888/2025 and the IHCE Implementation Guide. CI checks them against the guide's profiles; the [known errors](architecture/fhir-rda.md#51-profile-validation-in-ci) are listed and still to be fixed.
-- **AI-Assisted Medical Coding:** Gemini LLM integration for automated ICD-10/11 code extraction from clinical notes, family history, and chronic condition coding — with post-LLM validation against the Vulcano IHCE terminology catalogs.
+- **AI-Assisted Medical Coding:** Gemini LLM integration for automated ICD-10/11 code extraction from clinical notes, family history, and chronic condition coding — with post-LLM validation against the WHO ICD catalogs.
 - **Offline-First:** Optimized sync endpoints for mobile devices with limited connectivity.
 - **Robust Security:** JWT authentication, RBAC with multi-tenancy, a guardian device required to scan a minor's patient device (see Security § 2.2 for what it does and does not prove).
 - **Serverless Architecture:** Deployed on Google Cloud Run for automatic scalability.

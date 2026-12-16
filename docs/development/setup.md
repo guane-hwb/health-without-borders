@@ -107,17 +107,17 @@ A fresh Docker database starts completely empty. You must create the schema and 
     ```
     *(Check the script output or source code for the generated default login credentials, e.g., `doctor@hwb.org`).*
 
-3. **Load ICD-10/11 Terminology Catalogs:** Downloads the ICD-10 and ICD-11 code catalogs from the Vulcano IHCE Implementation Guide and generates compact lookup files used for post-LLM code validation.
+3. **Update the ICD-10/11 Terminology Catalogs (optional):** `app/data/icd10_codes.json` and `app/data/icd11_codes.json` are committed to the repository, so this step is only needed to update them. `scripts/sync_terminology.py` downloads the complete catalogs from the WHO ICD API (ICD-10 2019 in English, ICD-11 MMS in Spanish) and writes the compact lookup files used for post-LLM code validation. It needs WHO ICD API credentials (register at [icd.who.int/icdapi](https://icd.who.int/icdapi)); `WHO_CLIENT_ID` and `WHO_CLIENT_SECRET` work instead of the flags.
 
     ```bash
-    # If you have network access to Vulcano:
-    uv run python scripts/sync_terminology.py
+    uv run python scripts/sync_terminology.py --client-id "..." --client-secret "..."
 
-    # Or from locally saved CodeSystem JSON files:
-    uv run python scripts/sync_terminology.py --local CodeSystem-ICD10CO.json CodeSystem-ICD11CO.json
+    # Optional: Spanish ICD-10 names from the Vulcano fragment
+    uv run python scripts/sync_terminology.py --client-id "..." --client-secret "..." \
+        --vulcano-icd10 CodeSystem-ICD10CO.json
     ```
 
-    This generates `app/data/icd10_codes.json` and `app/data/icd11_codes.json`. These files are committed to the repository, so this step is only needed when updating the catalogs or setting up from scratch.
+    `--local ICD10.json ICD11.json` builds the files from the Vulcano fragments instead (about 395 codes). The script refuses to replace a larger catalog with a smaller one unless you pass `--force`, and with a fragment the service only checks the format of a code, not that it exists. The source and license status of the catalogs are in `THIRD_PARTY_NOTICES.md`.
 
 ---
 
