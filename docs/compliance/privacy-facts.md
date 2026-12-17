@@ -2,8 +2,8 @@
 
 **This page states what HWB does with personal data, as the code does it today: what is collected,
 where it is stored and processed, who processes it and for how long it is kept.** It is the
-technical input for the privacy policy and the impact assessment. It is not a privacy policy and not
-a legal opinion: which law applies, who is the controller and whether the processing is lawful are
+technical input for the [Privacy Policy](../legal/privacy-policy.md) and the impact assessment. It
+is not a privacy policy and not a legal opinion: which law applies, who is the controller and whether the processing is lawful are
 for the project's lawyer or the privacy and security mentor (see
 [Questions for legal review](#questions-for-legal-review)).
 
