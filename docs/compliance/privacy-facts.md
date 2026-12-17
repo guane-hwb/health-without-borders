@@ -66,8 +66,8 @@ No other third party receives personal data.
 - **Correction:** a health worker corrects patient data by editing the record and syncing it; the
   backend merges it with the stored copy ([Database Schema](../infrastructure/database.md)).
 - **Patients:** there is **no API to delete a patient record** or part of one, in PostgreSQL or the
-  FHIR store. Deleting one needs an operator with direct database and FHIR store access, and there is
-  no written procedure for it.
+  FHIR store. An operator with direct database and FHIR store access deletes one by hand, following
+  [Deleting a Patient](patient-deletion.md).
 - **Users:** an administrator can deactivate a user, revoke their sessions or delete the account
   (`DELETE /api/v1/users/{id}`, a hard delete).
 - **Devices:** a lost or replaced patient or guardian device is retired; its UID can no longer be
