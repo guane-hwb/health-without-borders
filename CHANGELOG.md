@@ -28,6 +28,8 @@ How a version is published: [QA & PR Workflow § Releases](docs/development/qa-p
 
 ### Changed
 
+- Privacy Policy §9: the apps will show the policy in full when the authorization is given, instead of
+  offering it as a downloadable PDF.
 - The RDA no longer carries the street, department and postal code of the patient, or the reaction
   and notes of an allergy, which the guide does not allow. They stay in the database, the app and the
   devices.
