@@ -7,6 +7,26 @@ All notable changes to the Health Without Borders backend are listed here. The f
 
 How a version is published: [QA & PR Workflow § Releases](docs/development/qa-plan.md#step-5-releases).
 
+## [Unreleased]
+
+### Fixed
+
+- **Discharge in the RDA:** «alta médica» was sent with the code the guide gives to «referido a otra
+  institución», and «remitido» with that of «derivado a otro servicio». Each option is now sent as
+  what it means. RDA bundles already stored keep the wrong code.
+- The RDA follows the guide 1.0.3 in the identifier of the bundle, the names of the demographic
+  codes, the reason of the empty sections, and the active mark of the professional, the institution
+  and its site. The patient is no longer named as custodian of a visit without an institution, and
+  nobody is named as having attested the RDA-Paciente.
+
+### Changed
+
+- The RDA no longer carries the street, department and postal code of the patient, or the reaction
+  and notes of an allergy, which the guide does not allow. They stay in the database, the app and the
+  devices.
+- CI checks the RDA with bundles shaped as the app sends them, and separates HWB's own errors from
+  the guide's and from those that only follow from another.
+
 ## [1.0.0] - 2026-12-16
 
 First tagged release. It brings to `main` the work merged into `develop` since 2026-09-21

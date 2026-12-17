@@ -104,12 +104,12 @@ class GCPHealthcareBackend(FHIRStoreBackend):
         Bundle ids are derived from the encounter (RDA-Consulta) or from the
         patient and its background (RDA-Paciente), so a bundle that was stored
         but whose response never arrived is recognised when it is sent again.
+
+        By value alone, whatever the system: the value is a UUID, and bundles
+        stored before 2026-12 carry another identifier system.
         """
-        identifier = bundle.get("identifier") or {}
-        system, value = identifier.get("system"), identifier.get("value")
-        if not value:
-            return None
-        return f"identifier={system}|{value}" if system else f"identifier={value}"
+        value = (bundle.get("identifier") or {}).get("value")
+        return f"identifier={value}" if value else None
 
     def send_bundle(self, bundle: dict) -> FHIRBundleSendResult:
         if not self._is_configured():
