@@ -11,6 +11,8 @@ How a version is published: [QA & PR Workflow § Releases](docs/development/qa-p
 
 ### Added
 
+- [Privacy Policy](docs/legal/privacy-policy.md) v1.0, in English and Spanish, published with the
+  documentation and in force since 2026-12-17.
 - [Deleting a Patient](docs/compliance/patient-deletion.md): how an operator deletes a patient by
   hand from the database and the FHIR store, and what is left. There is still no API for it.
 

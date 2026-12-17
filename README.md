@@ -167,6 +167,12 @@ Who owns the project, who does what and how decisions are made: [GOVERNANCE.md](
 
 ---
 
+## Privacy
+
+The privacy policy of the Health Without Borders platform is published at [guane-hwb.github.io/health-without-borders/legal/privacy-policy](https://guane-hwb.github.io/health-without-borders/legal/privacy-policy/) ([en español](https://guane-hwb.github.io/health-without-borders/legal/privacy-policy-es/)).
+
+---
+
 ## Ownership and License
 
 Health Without Borders is owned and maintained by **GUANE ENTERPRISES S.A.S.**, which holds the copyright of the source code and the "Health Without Borders" and "HWB" marks (see [PROJECT_CHARTER.md](PROJECT_CHARTER.md#5-trademarks)).
