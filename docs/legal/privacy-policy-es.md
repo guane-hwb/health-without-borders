@@ -65,7 +65,7 @@ El artículo 10, literal c, de la Ley 1581 de 2012 permite el tratamiento sin au
 
 ## 9. Cambios a esta Política
 
-Las modificaciones se notificarán con al menos 30 días de antelación al correo registrado o a través del punto de atención donde se registró al menor. Toda modificación futura debe pasar por el proceso de revisión legal interna documentada del proyecto. La versión vigente está publicada en https://guane-hwb.github.io/health-without-borders/legal/privacy-policy-es/ (español) y https://guane-hwb.github.io/health-without-borders/legal/privacy-policy/ (inglés); también estará disponible en formato PDF descargable en la aplicación móvil y en la aplicación web a partir de su próxima versión.
+Las modificaciones se notificarán con al menos 30 días de antelación al correo registrado o a través del punto de atención donde se registró al menor. Toda modificación futura debe pasar por el proceso de revisión legal interna documentada del proyecto. La versión vigente está publicada en https://guane-hwb.github.io/health-without-borders/legal/privacy-policy-es/ (español) y https://guane-hwb.github.io/health-without-borders/legal/privacy-policy/ (inglés) y, a partir de su próxima versión, la aplicación móvil y la aplicación web la muestran completa al otorgar la autorización.
 
 ## 10. Marco normativo
 

@@ -65,7 +65,7 @@ Article 10, literal c, of Law 1581 of 2012 permits processing without prior auth
 
 ## 9. Changes to this Policy
 
-Modifications will be notified at least 30 days in advance to the registered email or through the care point where the child was registered. Any future modification must pass the project's documented internal legal-review process. The current version is published at https://guane-hwb.github.io/health-without-borders/legal/privacy-policy/ (English) and https://guane-hwb.github.io/health-without-borders/legal/privacy-policy-es/ (Spanish); it will also be available as a downloadable PDF in the mobile and web applications from their next version.
+Modifications will be notified at least 30 days in advance to the registered email or through the care point where the child was registered. Any future modification must pass the project's documented internal legal-review process. The current version is published at https://guane-hwb.github.io/health-without-borders/legal/privacy-policy/ (English) and https://guane-hwb.github.io/health-without-borders/legal/privacy-policy-es/ (Spanish) and, from their next version, the mobile and web applications show it in full when the authorization is given.
 
 ## 10. Regulatory framework
 
