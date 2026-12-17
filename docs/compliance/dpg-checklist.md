@@ -8,7 +8,7 @@ security, **9b** inappropriate & illegal content, **9c** protection from harassm
 This is a **self-assessment**, not a DPGA decision and not a legal opinion. Items marked
 *legal review* must be confirmed by the project's lawyer or the privacy & security mentor.
 
-- **Assessed:** 2026-12-15, backend `develop` at `0cdcdaa`. First version 2026-11-30.
+- **Assessed:** 2026-12-17, backend `develop` at `3996218`. First version 2026-11-30.
 - **Standard version:** 1.1.7 (2025-06-26), the latest entry in the
   [DPG Standard changelog](https://github.com/DPGAlliance/DPG-Standard/blob/main/CHANGELOG.md).
   `standard.md` in that repository still says 1.1.4 and its README says 1.1.6.
@@ -34,8 +34,18 @@ This is a **self-assessment**, not a DPGA decision and not a legal opinion. Item
 | 7  | Adherence to privacy & applicable laws | 🟡 Partial | <ul><li>[Technical privacy facts](privacy-facts.md): data collected, storage, processors, retention and consent as implemented</li><li>Guardian consent recorded with its policy version ([schemas/patient.py](https://github.com/guane-hwb/health-without-borders/blob/develop/app/schemas/patient.py))</li><li>RDA built per Res. 1888/2025</li><li>Team documents, outside the repository: privacy policy v1.0, retention policy v1.0, draft terms of use, data responsibility framework v1.3 and privacy impact assessment, corrected on 2026-12-15 to match the software</li><li>[Manual procedure to delete a patient](patient-deletion.md) (2026-12-17)</li></ul> | The corrected documents are unpublished, the app shows its own v1.1 notice, and three promised features are missing. **Plan:**<ul><li>Legal review, then publish the documents</li><li>Build: policy PDF and terms acceptance in the app; FHIR access logs kept 5 years</li><li>Replace the app's v1.1 notice and its «Cumple Ley 1581/2012» claim</li><li>Lawyer: applicable laws, and whether the API must require consent</li></ul> |
 | 8  | Adherence to standards & best practices | ✅ Met | <ul><li>FHIR R4 bundles following the Colombian RDA guide ([fhir-rda.md](../architecture/fhir-rda.md))</li><li>CI on every PR: ruff, mypy, pip-audit, `alembic check`, PostgreSQL integration tests, 100 % line and branch coverage ([ci.yml](https://github.com/guane-hwb/health-without-borders/blob/develop/.github/workflows/ci.yml))</li><li>RDA profiles checked in CI with the official HL7 validator, guide `minsalud.fhir.co.rda` 1.0.3 ([§ 5.1](../architecture/fhir-rda.md#51-profile-validation-in-ci))</li></ul> | — |
 | 9a | Data privacy & security | 🟡 Partial | <ul><li>NFC payloads encrypted with AES-256-GCM, keys wrapped by a KEK ([nfc-key-management.md](../infrastructure/nfc-key-management.md))</li><li>Role-based access with user accounts per organization; every patient access logged, emergency access audited</li><li>JSON logs without health data; Healthcare API Data Access logs kept 400 days ([healthcare-api.md](../infrastructure/healthcare-api.md))</li><li>Least-privilege service accounts</li><li>Security review (2026-10-15) and backend audits (2026-11-04, 2026-11-30)</li><li>GitHub private vulnerability reporting (2026-12-11)</li><li>[Manual procedure to delete a patient](patient-deletion.md) (2026-12-17)</li></ul> | Pre-production tasks are pending, and clinical notes reach the LLM as written. **Plan, before real patients:**<ul><li>New KEK and keyring, with custody and a restore test</li><li>Redis-backed rate limiter</li><li>Open NFC design items</li><li>Automatic error alerts</li><li>Lawyer: is disclosing the notes sent to the LLM enough</li></ul> |
-| 9b | Inappropriate & illegal content | 🟡 Partial | <ul><li>Content is entered by health workers: clinical notes, allergies, consent signatures</li><li>[Content and harassment policy](content-and-harassment-policy.md) (2026-12-11): content not allowed, how to report, who reviews and in what time, how content is redacted</li><li>Community space: GitHub Discussions</li><li>[Manual procedure to delete a patient](patient-deletion.md) (2026-12-17)</li></ul> | Redaction is manual, and the privacy policies delete records on revocation while the content policy keeps them. **Plan:**<ul><li>Lawyer: may a record be deleted, and who receives illegal content</li><li>Align the policies with that answer</li><li>Optional: a redaction API</li></ul> |
+| 9b | Inappropriate & illegal content | ✅ Met | <ul><li>Content is entered by health workers: clinical notes, allergies, consent signatures</li><li>[Content and harassment policy](content-and-harassment-policy.md) (2026-12-11): content not allowed, how to report, who reviews and in what time, how content is redacted</li><li>Community space: GitHub Discussions</li><li>[Manual procedure to delete a patient](patient-deletion.md) (2026-12-17)</li></ul> | — |
 | 9c | Protection from harassment | ✅ Met | <ul><li>[Code of Conduct](https://github.com/guane-hwb/health-without-borders/blob/develop/CODE_OF_CONDUCT.md), enforcement contact support@guane.com.co</li><li>[Policy](content-and-harassment-policy.md#harassment): minors are data subjects, never users; the app has no messaging; misuse of access is detected and stopped</li><li>The HWB technical lead moderates Discussions; patients and guardians complain in person to the organization that treated them</li></ul> | Offline device reads are not in the access log. **Plan:** log them in the app and sync them, like emergency access. |
+
+## What changed since the 2026-12-15 version
+
+- **9b:** 🟡 → ✅. Removing content is manual by design, and both ways are now written down:
+  inappropriate content is redacted in its field, and a whole patient is deleted at the
+  organization's request following [Deleting a Patient](patient-deletion.md). UNICEF's technical
+  mentor confirmed that a manual procedure is enough. The two no longer conflict: redaction
+  keeps the record, deletion removes it. Illegal content goes to guane's lawyer, who decides
+  case by case which authority receives it.
+- **7, 9a:** the manual deletion procedure is listed as evidence; their status does not change.
 
 ## What changed since the 2026-12-14 version
 
@@ -138,7 +148,7 @@ Decisions (legal or product):
 - [x] Which open alternatives to adopt: HAPI FHIR for the FHIR store; for the LLM, no backend is shipped and each deployment adds the one for its model (2026-12-01). *(4)*
 - [x] Whether the app should offer manual ICD coding: not for now; `noop` with R69 is the mode without a model (2026-12-15). *(4)*
 - [x] Who moderates content and community spaces, in what time, and the complaint channel for patients and guardians: the HWB technical lead moderates the community; patients and guardians complain in person to the organization that treated them (2026-12-11). *(9b, 9c)*
-- [ ] Whether a clinical record may be deleted entirely, and which authority receives illegal content (legal review). *(9b)*
+- [x] How a whole record is deleted: by hand, at the organization's request, following [Deleting a Patient](patient-deletion.md); the access log is kept in the deletion record. Illegal content: guane's lawyer decides case by case which authority receives it (2026-12-17). *(9b)*
 - [x] The two RDA points: every diagnosis goes as `confirmed`, with the certainty in the RIPS diagnosis type and the AI provenance in the database; the guardian is not sent (2026-12-11). *(8)*
 - [x] The threshold for small-cell suppression: 5; counts from 1 to 4 are not shown (2026-12-11). *(6)*
 - [ ] Who signs the evidence for indicators 7–9 on behalf of the project.

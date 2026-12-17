@@ -8,9 +8,9 @@ patient.
 - **Written:** 2026-12-17, checked against backend `develop` at `3996218`. The SQL was run on
   PostgreSQL 15 with the migrations up to `0014`, and the FHIR steps against the pilot's Cloud
   Healthcare API FHIR store, with synthetic data only.
-- **Not a legal opinion:** whether a clinical record may be deleted, given the duty to keep clinical
-  records, and whether the access log must be kept, are for the project's lawyer to say. This page
-  says how it is done, not when it is allowed.
+- **When it is allowed:** the health organization that registered the patient decides whether a
+  record is deleted, under the duty to keep clinical records that applies to it. This page says how
+  it is done.
 
 ## When
 
@@ -190,8 +190,8 @@ DELETE FROM patients WHERE id = :'pid';
 - The tables have no `ON DELETE` rule: PostgreSQL refuses to delete the patient while a row of
   `patient_access_log` or `retired_device_uids` points to it, so a missed step fails instead of
   leaving rows behind.
-- **Decision pending (lawyer):** whether the access log must be kept. These steps keep it as the
-  two CSV files of the deletion record, without the patient's identity.
+- **The access log is kept** in the deletion record, as the two CSV files, without the patient's
+  identity (project decision, 2026-12-17).
 
 ## 5. Destroy the devices
 
