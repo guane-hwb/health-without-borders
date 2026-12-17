@@ -9,6 +9,11 @@ How a version is published: [QA & PR Workflow § Releases](docs/development/qa-p
 
 ## [Unreleased]
 
+### Added
+
+- [Deleting a Patient](docs/compliance/patient-deletion.md): how an operator deletes a patient by
+  hand from the database and the FHIR store, and what is left. There is still no API for it.
+
 ### Fixed
 
 - **Discharge in the RDA:** «alta médica» was sent with the code the guide gives to «referido a otra

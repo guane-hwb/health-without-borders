@@ -81,7 +81,8 @@ These are the same times as [SECURITY.md](https://github.com/guane-hwb/health-wi
 
 - A health worker corrects a record by editing it and syncing it.
 - Inappropriate content is **corrected or redacted in the field where it is**; the patient's record
-  is not deleted. Whether a clinical record may ever be deleted entirely is for the lawyer to say.
+  is not deleted. A whole record is deleted only at the organization's request, following
+  [Deleting a Patient](patient-deletion.md).
 - There is no API to delete content from a patient record, so a redaction follows these steps:
     1. The organization's administrator asks for it in writing, at support@guane.com.co.
     2. A second person at guane approves it.
