@@ -28,6 +28,9 @@ How a version is published: [QA & PR Workflow § Releases](docs/development/qa-p
 
 ### Changed
 
+- [Technical Privacy Facts](docs/compliance/privacy-facts.md): consent as the app v1.5.0 records it,
+  with the Privacy Policy v1.0 shown in full and the version `privacy-policy-v1.0`; consents given
+  before keep `v1.1`.
 - Privacy Policy §9: the apps will show the policy in full when the authorization is given, instead of
   offering it as a downloadable PDF.
 - The RDA no longer carries the street, department and postal code of the patient, or the reaction
