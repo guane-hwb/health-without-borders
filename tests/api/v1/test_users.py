@@ -322,8 +322,8 @@ def test_a_superadmin_still_gets_the_explicit_message(client, db_session):
     _mk_user(db_session, org.id, "taken@clinic.org", UserRole.doctor)
     app.dependency_overrides[get_current_user] = lambda: sa
 
-    resp = client.post("/api/v1/users/", json={**_new_user_payload("taken@clinic.org"),
-                                               "organization_id": org.id})
+    resp = client.post("/api/v1/users/", json=_new_user_payload(
+        "taken@clinic.org", role="org_admin", organization_id=org.id))
 
     assert resp.json()["detail"] == "The user with this email already exists in the system."
 
@@ -337,6 +337,24 @@ def test_create_user_superadmin_requires_organization_id(client, db_session):
     assert resp.status_code == 400, resp.text
     assert "organization_id" in resp.json()["detail"]
     assert db_session.query(User).filter(User.email == "new@clinic.org").first() is None
+
+
+@pytest.mark.parametrize("role", ["doctor", "nurse", "superadmin"])
+def test_a_superadmin_creates_only_org_admins(client, db_session, app_log, role):
+    """Clinical staff belong to their organization's admin, whatever organization is sent."""
+    hq, org = _seed_org(db_session, "HQ"), _seed_org(db_session, "Clinic B")
+    sa = _mk_user(db_session, hq.id, "sa@hq.org", UserRole.superadmin)
+    app.dependency_overrides[get_current_user] = lambda: sa
+
+    for organization_id in (hq.id, org.id):
+        resp = client.post("/api/v1/users/", json=_new_user_payload(
+            role=role, organization_id=organization_id))
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["detail"] == "Superadmins can only create 'org_admin' accounts."
+
+    assert db_session.query(User).filter(User.email == "new@clinic.org").first() is None
+    refused = [r for r in app_log.records if f"tried to create a user with role={role}" in r.getMessage()]
+    assert len(refused) == 2
 
 
 def test_create_user_superadmin_in_target_organization(client, db_session):
@@ -510,19 +528,14 @@ def test_create_user_rejects_an_incomplete_or_invalid_document(client, db_sessio
 
 
 def test_the_same_document_can_have_accounts_in_two_organizations(client, db_session):
-    hq = _seed_org(db_session, "HQ")
-    sa = _mk_user(db_session, hq.id, "sa@hq.org", UserRole.superadmin)
-    org_a_id = _seed_org(db_session, "Org A").id
-    org_b_id = _seed_org(db_session, "Org B").id
-    _act_as(db_session, sa)
     document = {"document_type": "CE", "document_number": "987654"}
+    created = []
+    for name in ("a", "b"):
+        org = _seed_org(db_session, f"Org {name}")
+        _act_as(db_session, _mk_user(db_session, org.id, f"admin@{name}.org", UserRole.org_admin))
+        created.append(client.post("/api/v1/users/", json=_new_user_payload(f"doc@{name}.org", **document)))
 
-    first = client.post("/api/v1/users/", json=_new_user_payload(
-        "doc@a.org", organization_id=org_a_id, **document))
-    second = client.post("/api/v1/users/", json=_new_user_payload(
-        "doc@b.org", organization_id=org_b_id, **document))
-
-    assert (first.status_code, second.status_code) == (201, 201)
+    assert [r.status_code for r in created] == [201, 201]
 
 
 def test_me_and_the_user_list_return_the_document(client, db_session):

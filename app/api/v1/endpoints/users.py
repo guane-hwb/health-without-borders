@@ -62,7 +62,7 @@ def create_user(
     Create a new user in the system.
 
     **Role restrictions:**
-    - `superadmin`: Can create users of any role in any organization.
+    - `superadmin`: Can only create `org_admin` accounts, in any organization.
     Must provide `organization_id` in the request body.
     - `org_admin`: Can only create `doctor` or `nurse` accounts.
     The new user is automatically assigned to the caller's organization,
@@ -74,6 +74,7 @@ def create_user(
     - `400`: `superadmin` did not provide `organization_id`.
     - `403`: Caller is a `doctor` or `nurse`.
     - `403`: `org_admin` attempted to create an `org_admin` or `superadmin`.
+    - `403`: `superadmin` attempted to create any role other than `org_admin`.
     - `404`: `superadmin` provided an `organization_id` that does not exist.
     """
     logger.info(f"User creation attempt by actor_id={current_user.id} (Role: {current_user.role}).")
@@ -91,6 +92,19 @@ def create_user(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Organization Admins can only create 'doctor' or 'nurse' accounts."
+        )
+
+    # A superadmin has no clinical access and must not grant it to itself by
+    # creating a clinical account: each organization creates its own staff.
+    if current_user.role == UserRole.superadmin and user_in.role != UserRole.org_admin:
+        logger.warning(
+            "superadmin actor_id=%s tried to create a user with role=%s",
+            current_user.id,
+            user_in.role.value,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Superadmins can only create 'org_admin' accounts.",
         )
 
     # 3. Check if email already exists globally
@@ -114,7 +128,7 @@ def create_user(
 
     ## 4. Enforce Multi-Tenancy based on Role
     if current_user.role == UserRole.superadmin:
-        # SuperAdmin can create users for any organization, but must specify the target organization
+        # A superadmin creates the org_admin of any organization, but must specify the target organization
         if not user_in.organization_id:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

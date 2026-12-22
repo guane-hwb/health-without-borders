@@ -28,6 +28,9 @@ How a version is published: [QA & PR Workflow § Releases](docs/development/qa-p
 
 ### Changed
 
+- A `superadmin` can only create `org_admin` accounts (`POST /users/` answers `403` for any other
+  role). Each organization creates its own doctors and nurses, as the app already does. Managing
+  existing accounts does not change.
 - [Technical Privacy Facts](docs/compliance/privacy-facts.md): consent as the app v1.5.0 records it,
   with the Privacy Policy v1.0 shown in full and the version `privacy-policy-v1.0`; consents given
   before keep `v1.1`.

@@ -254,7 +254,7 @@ def test_create_user_in_unknown_organization_returns_404(client, db_session):
             "email": "nueva.persona@org.org",
             "full_name": "Persona Sintetica",
             "password": "SecurePassword123!",
-            "role": "doctor",
+            "role": "org_admin",
             "organization_id": "no-existe",
         },
     )
