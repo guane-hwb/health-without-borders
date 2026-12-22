@@ -6,7 +6,7 @@ PostgreSQL and from the FHIR store, and keep a record of the deletion that holds
 patient.
 
 - **Written:** 2026-12-17, checked against backend `develop` at `3996218`. The SQL was run on
-  PostgreSQL 15 with the migrations up to `0014`, and the FHIR steps against the pilot's Cloud
+  PostgreSQL 15 with the migrations up to `0015`, and the FHIR steps against the pilot's Cloud
   Healthcare API FHIR store, with synthetic data only.
 - **When it is allowed:** the health organization that registered the patient decides whether a
   record is deleted, under the duty to keep clinical records that applies to it. This page says how

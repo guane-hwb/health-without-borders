@@ -18,11 +18,12 @@ The system generates two types of FHIR R4 Bundles, both of type `document`:
 
 ## 2. Delta Sync Logic
 
-The system tracks which bundles have already been sent to the FHIR Store using three database columns on the `patients` table:
+The system tracks which bundles have already been sent to the FHIR Store using four database columns on the `patients` table:
 
 - `synced_encounter_ids` (JSON list): `encounterIdentifier` UUIDs of visits already transmitted.
 - `rda_paciente_sent` (Boolean): Whether the RDA-Paciente bundle has been sent at least once.
-- `background_data_hash` (SHA-256): Hash of background data fields (demographics, guardians, allergies, chronic conditions, medications).
+- `background_data_hash` (SHA-256): Hash of the background the RDA-Paciente carries (demographics, allergies, chronic conditions, family history, medications). What the document does not carry is left out, so changing only that sends nothing: weight, height, arm circumference, blood type, ethnic community, street, department and postal code, the guardians, the reaction and notes of an allergy, and the personal and family history notes.
+- `rda_paciente_seq` (Integer): How many RDA-Paciente bundles the FHIR Store has accepted.
 
 On each `/sync` call:
 
@@ -36,11 +37,13 @@ A bundle can be sent twice: the app retries a `/sync` that was slow, or the FHIR
 
 - **Deterministic bundle ids.** `Bundle.id` and `Bundle.identifier.value` are a UUID v5, the same every time the same document is built:
   - RDA-Consulta: from the visit's `encounterIdentifier`;
-  - RDA-Paciente: from `patientId` and `background_data_hash`, so a changed background is a new document.
+  - RDA-Paciente: from `patientId`, `background_data_hash` and `rda_paciente_seq`, so a changed background is a new document even when it returns to an earlier state. Without the count, removing an allergy added by mistake gave the id of the first document: the FHIR Store kept that one and its latest RDA-Paciente still had the allergy (backend audit 2026-12-22, `be-22dic26-rda-no-refleja-una-alergia-revertida`). A re-send before the Store accepts it keeps the count, so it is still recognised. When an RDA-Paciente is sent and not accepted, the hash is cleared: the Store may hold it all the same, so the next `/sync` sends the background again.
 - **Conditional create.** The GCP backend sends each bundle with `If-None-Exist: identifier=<value>`. The value is a UUID, so the system is left out: bundles stored before 2026-12-16 carry another one. When the FHIR Store already holds it, it answers `200` without creating anything, and that counts as delivered. A `412` (more than one match, left by sends before this existed) also counts as delivered.
 - **One sender per patient.** Before sending, `/sync` claims the delivery in `patients.fhir_delivery_claimed_until`, under the row lock, and decides the bundles from the tracking columns read under that lock. A second `/sync` for the same patient that arrives meanwhile does not send; it answers `fhir_status: "in_progress"`, the app keeps the row pending, and its next attempt finds the bundles recorded. The claim is given back with the delivery record and expires after `FHIR_DELIVERY_CLAIM_SECONDS` (360 s, longer than any request can live), so a request that dies while sending does not hold it.
 
 Bundles sent before this change have random identifiers, so the first re-send of one of those is not recognised.
+
+The hash changed on 2026-12-22, so each patient registered before gets one more RDA-Paciente in its next `/sync`.
 
 ### 2.2. Resource Ids
 
@@ -153,7 +156,7 @@ In that corrected copy the patient, the background conditions, the family histor
 **What the RDA says and what it leaves out.** Where the guide allows no place for a datum, it stays in the database, the app and the devices. Bundles stored before each change keep what they had.
 
 - **Diagnoses** (2026-12-11): every visit diagnosis is sent as `confirmed`, as `ConditionRDA` fixes, whether a clinician or the AI coded it. The certainty the professional chose travels as the RIPS diagnosis type on `Encounter.diagnosis` (01 impresión diagnóstica, 02 confirmado nuevo, 03 confirmado repetido). Whether the code came from the AI is kept in the database (`source`, `model`, `generatedAt`) and is not in the RDA. A medical lead should validate this reading of the guide.
-- **Guardians** (2026-12-11): not sent. `PatientRDA` allows no `Patient.contact`, and the guide has no profile for a related person. They are still part of `background_data_hash`, so a change to them resends an RDA-Paciente; leaving them out would have changed every stored hash and resent one for every patient.
+- **Guardians** (2026-12-11): not sent. `PatientRDA` allows no `Patient.contact`, and the guide has no profile for a related person. They were part of `background_data_hash` until 2026-12-22, when it changed for other reasons.
 - **Address** (2026-12-16): municipality, country and zone. `PatientRDA` allows no street, department or postal code.
 - **Allergies** (2026-12-16): category and allergen. Both allergy profiles allow no reaction and no note, and define the text as the allergen's name. A medical lead should confirm that the RDA may go without the reaction.
 - **Discharge** (2026-12-16): HWB numbers its options differently from `CondicionyDestinoUsuarioEgreso`, and the number used to be sent as it was, so «alta médica» (04) reached the RDA as «referido a otra institución». Now each option is sent as what it means: alta voluntaria and alta médica as 01 (home), fallecido as 02, remitido as 04 (referred to another institution). A medical lead should confirm the equivalences.

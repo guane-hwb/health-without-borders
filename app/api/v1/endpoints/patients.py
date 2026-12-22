@@ -777,7 +777,7 @@ async def sync_patient(
             channel=SYNC,
         )
 
-        def build_bundles(synced_ids, last_bg_hash, paciente_sent):
+        def build_bundles(synced_ids, last_bg_hash, paciente_sent, paciente_seq=0):
             # background_data_hash is the hash the FHIR Store last accepted.
             return convert_to_fhir_rda(
                 rda_source,
@@ -785,6 +785,7 @@ async def sync_patient(
                 rda_paciente_already_sent=paciente_sent,
                 background_data_changed=paciente_sent and last_bg_hash != current_bg_hash,
                 background_hash=current_bg_hash,
+                rda_paciente_seq=paciente_seq,
             )
 
         fhir_bundles, new_encounter_ids = build_bundles(
@@ -823,6 +824,7 @@ async def sync_patient(
             fhir_status = "success" if not fhir_bundles else "unknown"
         accepted_encounter_ids: list[str] = []
         sent_background_hash = None
+        rda_paciente_unconfirmed = False
         for i, (bundle, encounter_id) in enumerate(zip(fhir_bundles, bundle_kinds)):
             result = await asyncio.to_thread(fhir_backend.send_bundle, bundle)
             bundle_status = result.get("status", "unknown")
@@ -835,6 +837,7 @@ async def sync_patient(
                     bundle_status,
                 )
                 fhir_status = bundle_status
+                rda_paciente_unconfirmed |= encounter_id is None
                 continue
             if fhir_status == "unknown":
                 fhir_status = "success"
@@ -852,7 +855,7 @@ async def sync_patient(
         await asyncio.to_thread(
             record_fhir_delivery,
             db, saved_patient_id, accepted_encounter_ids, sent_background_hash,
-            claimed,
+            claimed, rda_paciente_unconfirmed,
         )
 
         # The server kept part of its own copy: send it back, so the device

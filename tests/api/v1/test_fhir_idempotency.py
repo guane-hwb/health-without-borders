@@ -8,6 +8,7 @@ Backend audit 2026-11-04:
 - be-nov26-reintento-duplica-rda-en-fhir: a retried or overlapping /sync sent
   the same RDA-Consulta again, with a new random identifier each time.
 """
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
@@ -27,7 +28,11 @@ from app.services.fhir_service import (
     rda_consulta_bundle_id,
     rda_paciente_bundle_id,
 )
-from app.services.patient_service import claim_fhir_delivery, record_fhir_delivery
+from app.services.patient_service import (
+    claim_fhir_delivery,
+    compute_background_hash,
+    record_fhir_delivery,
+)
 from tests.api.v1.test_fhir_delivery import CONSULTA, FakeStore, _kind, _payload, _sync
 from tests.api.v1.test_fhir_service import _make_patient, _make_visit
 from tests.api.v1.test_patients import VISIT_1
@@ -247,7 +252,7 @@ def test_a_claim_is_taken_once_and_given_back(client, db_session, store):
     now = datetime.now(timezone.utc)
 
     state = claim_fhir_delivery(db_session, patient.id, now)
-    assert state == (list(patient.synced_encounter_ids), patient.background_data_hash, True)
+    assert state == (list(patient.synced_encounter_ids), patient.background_data_hash, True, 1)
     assert claim_fhir_delivery(db_session, patient.id, now + timedelta(seconds=5)) is None
 
     record_fhir_delivery(db_session, patient.id, [], None, release_claim=True)
@@ -296,7 +301,7 @@ def test_bundles_are_decided_from_what_the_claim_reads(client, db_session, store
     """Another request delivered the visit between this one's save and its claim."""
     patient = _stored_patient(client, db_session, store)
     delivered = (
-        [VISIT_1["encounterIdentifier"]], patient.background_data_hash, True,
+        [VISIT_1["encounterIdentifier"]], patient.background_data_hash, True, 1,
     )
 
     with patch("app.api.v1.endpoints.patients.claim_fhir_delivery", return_value=delivered):
@@ -327,3 +332,148 @@ def test_identity_check_tolerates_a_record_without_json(db_session):
     patient = Patient(first_name="Lucía", full_record_json=None)
 
     assert _stored_given_names(patient) == ("Lucía", None)
+
+
+# ---------------------------------------------------------------------------
+# The latest RDA-Paciente says what HWB holds
+# (audit be-22dic26-rda-no-refleja-una-alergia-revertida)
+# ---------------------------------------------------------------------------
+
+
+class ConditionalStore:
+    """Creates a bundle only if its identifier is not stored, as FHIR R4 does."""
+
+    def __init__(self):
+        self.documents: list[dict] = []
+        self.answer_lost = False
+
+    def send_bundle(self, bundle):
+        value = bundle["identifier"]["value"]
+        if value not in [d["identifier"]["value"] for d in self.documents]:
+            self.documents.append(bundle)
+        return {"status": "error"} if self.answer_lost else {"status": "success"}
+
+    def latest_allergies(self) -> list[str]:
+        return [
+            e["resource"]["code"]["text"] for e in self.documents[-1]["entry"]
+            if e["resource"]["resourceType"] == "AllergyIntolerance"
+        ]
+
+
+@pytest.fixture
+def conditional_store():
+    fake = ConditionalStore()
+    with patch.object(fhir_backend, "send_bundle", side_effect=fake.send_bundle):
+        yield fake
+
+
+PENICILLIN = [{"category": "01", "allergen": "Penicilina"}]
+
+
+def _set_allergies(client, db_session, allergies, status="success"):
+    """Sync on top of the last version, so an empty list removes what was there."""
+    version = getattr(db_session.query(Patient).one_or_none(), "record_version", None)
+    response = _sync(client, _payload(allergies=allergies, baseVersion=version))
+    assert (response.status_code, response.json()["fhir_status"]) == (201, status)
+    db_session.expire_all()
+    assert len(db_session.query(Patient).one().full_record_json["allergies"]) == len(allergies)
+
+
+@pytest.mark.parametrize("first, second", [([], PENICILLIN), (PENICILLIN, [])])
+def test_background_that_returns_to_an_earlier_state_is_a_new_document(
+    client, db_session, conditional_store, first, second
+):
+    for allergies in (first, second, first):
+        _set_allergies(client, db_session, allergies)
+
+    assert len(conditional_store.documents) == 3
+    assert conditional_store.latest_allergies() == [a["allergen"] for a in first]
+    assert db_session.query(Patient).one().rda_paciente_seq == 3
+
+
+def test_a_retry_after_a_lost_answer_is_the_same_document(client, db_session, conditional_store):
+    _set_allergies(client, db_session, [])
+    conditional_store.answer_lost = True
+    _set_allergies(client, db_session, PENICILLIN, "error")
+    conditional_store.answer_lost = False
+
+    _set_allergies(client, db_session, PENICILLIN)
+    _set_allergies(client, db_session, PENICILLIN)
+
+    assert len(conditional_store.documents) == 2
+
+
+def test_a_change_undone_after_a_lost_answer_still_reaches_the_store(
+    client, db_session, conditional_store
+):
+    """The Store holds the allergy HWB believes was never delivered."""
+    _set_allergies(client, db_session, [])
+    conditional_store.answer_lost = True
+    _set_allergies(client, db_session, PENICILLIN, "error")
+    conditional_store.answer_lost = False
+
+    _set_allergies(client, db_session, [])
+
+    assert conditional_store.latest_allergies() == []
+
+
+def test_a_first_rda_paciente_keeps_the_id_it_had():
+    assert rda_paciente_bundle_id("p", "h", 0) == rda_paciente_bundle_id("p", "h")
+    assert len({rda_paciente_bundle_id("p", "h", n) for n in range(4)}) == 4
+
+
+def _rda_content(record) -> list:
+    """What an RDA-Paciente says, without its dates and random references."""
+    bundle = build_rda_paciente(PatientFullRecord.model_validate(record), "h")
+
+    def clean(node):
+        if isinstance(node, dict):
+            return {k: clean(v) for k, v in node.items()
+                    if k not in {"reference", "fullUrl", "date", "timestamp", "id", "lastUpdated"}}
+        return [clean(n) for n in node] if isinstance(node, list) else node
+
+    return clean(bundle["entry"])
+
+
+@pytest.mark.parametrize("path, value, in_rda", [
+    (("patientInfo", "weight"), 99.0, False),
+    (("patientInfo", "height"), 150.0, False),
+    (("patientInfo", "bloodType"), "AB-", False),
+    (("patientInfo", "nationalityName"), "Otra", False),
+    (("patientInfo", "address", "street"), "Calle 2", False),
+    (("patientInfo", "address", "state"), "Otro", False),
+    (("patientInfo", "address", "zipCode"), "000000", False),
+    (("guardianInfo", "phone"), "+573009999999", False),
+    (("allergies", 0, "reaction"), "Urticaria", False),
+    (("allergies", 0, "notes"), "Leve", False),
+    (("backgroundHistory", "personalHistory"), "Otra", False),
+    (("backgroundHistory", "familyHistoryNotes"), "Otra", False),
+    (("patientInfo", "firstName"), "Otra", True),
+    (("patientInfo", "address", "cityCode"), "05001", True),
+    (("patientInfo", "address", "zone"), "02", True),
+    (("patientInfo", "disabilityCategory"), "02", True),
+    (("allergies", 0, "allergen"), "Látex", True),
+    (("backgroundHistory", "familyHistory", 0, "conditionDescription"), "Asma", True),
+])
+def test_the_hash_changes_only_with_what_the_document_says(path, value, in_rda):
+    """be-22dic26-rda-duplicado-por-datos-que-no-lleva."""
+    before = PatientFullRecord.model_validate(_payload(allergies=PENICILLIN)).model_dump(mode="json")
+    after = deepcopy(before)
+    target = after
+    for key in path[:-1]:
+        target = target[key]
+    assert target[path[-1]] != value
+    target[path[-1]] = value
+
+    assert (_rda_content(before) != _rda_content(after)) is in_rda
+    assert (compute_background_hash(before) != compute_background_hash(after)) is in_rda
+
+
+def test_a_new_weight_sends_no_document(client, db_session, conditional_store):
+    _set_allergies(client, db_session, [])
+    info = {**_payload()["patientInfo"], "weight": 16.4}
+
+    response = _sync(client, _payload(allergies=[], patientInfo=info, baseVersion=1))
+
+    assert response.json()["fhir_status"] == "success"
+    assert len(conditional_store.documents) == 1

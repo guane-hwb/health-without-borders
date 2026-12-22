@@ -18,6 +18,11 @@ How a version is published: [QA & PR Workflow § Releases](docs/development/qa-p
 
 ### Fixed
 
+- **Latest RDA-Paciente:** an allergy, condition or medication added and then removed (or the other
+  way round) left the FHIR store with the wrong document as the latest one. Each change is now a new
+  document. A change to data the RDA does not carry (weight, height, blood type, guardians, street…)
+  no longer sends a copy. Adds migration `0015`; each patient gets one more RDA-Paciente in its next
+  sync.
 - **Discharge in the RDA:** «alta médica» was sent with the code the guide gives to «referido a otra
   institución», and «remitido» with that of «derivado a otro servicio». Each option is now sent as
   what it means. RDA bundles already stored keep the wrong code.
