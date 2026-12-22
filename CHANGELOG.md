@@ -25,6 +25,9 @@ How a version is published: [QA & PR Workflow § Releases](docs/development/qa-p
   codes, the reason of the empty sections, and the active mark of the professional, the institution
   and its site. The patient is no longer named as custodian of a visit without an institution, and
   nobody is named as having attested the RDA-Paciente.
+- **Sign-in after an old failure:** an account with a failed sign-in older than 15 minutes got a `500`
+  on every attempt, even with the right password. Simultaneous sign-ins no longer deadlock while old
+  failures are cleaned up.
 
 ### Changed
 

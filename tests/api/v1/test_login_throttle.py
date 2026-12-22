@@ -123,6 +123,29 @@ def test_old_failures_do_not_count(client, db_session, accounts):
     assert _login(client, password=PASSWORD).status_code == 200
 
 
+def _age_the_streak(db_session):
+    past = settings.LOGIN_FAILURE_WINDOW_SECONDS + 60
+    _move_back(db_session, first_failure_at=past, last_failure_at=past)
+
+
+def test_an_old_failure_of_the_same_account_does_not_break_the_sign_in(client, db_session, accounts):
+    """be-22dic26-login-500-tras-fallo-antiguo: the clean-up removed the row being written."""
+    _login(client)
+    _age_the_streak(db_session)
+
+    assert _login(client, password=PASSWORD).status_code == 200
+    assert _row(db_session) is None
+
+
+def test_a_wrong_password_after_an_old_failure_starts_a_new_streak(client, db_session, accounts):
+    for _ in range(3):
+        _login(client)
+    _age_the_streak(db_session)
+
+    assert _login(client).status_code == 401
+    assert _row(db_session).failures == 1
+
+
 def test_email_case_does_not_matter(client, db_session, accounts):
     for email in ("DOC@clinic.org", "doc@CLINIC.org", " doc@clinic.org", "Doc@Clinic.Org", "doc@clinic.org"):
         _login(client, email)
