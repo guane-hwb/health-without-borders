@@ -1,6 +1,6 @@
 import logging
 import os
-from typing import Generator
+from typing import Generator, Optional
 from urllib.parse import urlsplit
 
 # Tests never talk to Google. A developer's .env usually selects the real FHIR
@@ -21,6 +21,11 @@ from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 from sqlalchemy.pool import StaticPool  # noqa: E402
 
+from app.api.deps import (  # noqa: E402
+    get_current_user,
+    get_current_user_allowing_temporary_password,
+)
+from app.core import session_gate  # noqa: E402
 from app.db.base import Base  # noqa: E402
 from app.db.session import get_db  # noqa: E402
 from app.main import app  # noqa: E402
@@ -103,6 +108,21 @@ def reset_dependency_overrides() -> Generator[None, None, None]:
     """
     yield
     app.dependency_overrides.clear()
+
+@pytest.fixture(autouse=True)
+def session_gate_follows_the_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    A test that overrides ``get_current_user`` sends no token, so the check
+    made before the body is read steps aside, as the dependency does.
+    """
+    real = session_gate.refusal
+    replaced = {get_current_user, get_current_user_allowing_temporary_password}
+
+    def refusal(authorization: str) -> Optional[str]:
+        return None if replaced & app.dependency_overrides.keys() else real(authorization)
+
+    monkeypatch.setattr(session_gate, "refusal", refusal)
+
 
 @pytest.fixture
 def count_every_cell(monkeypatch: pytest.MonkeyPatch) -> None:

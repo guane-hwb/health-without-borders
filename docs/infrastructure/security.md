@@ -143,7 +143,8 @@ API endpoints that are vulnerable to brute-force attacks (`/login/access-token`,
 ### 4.4. HTTP Hardening
 
 - **Security headers on every response:** `Strict-Transport-Security: max-age=31536000`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`; plus `Cache-Control: no-store` on every response under `/api/v1` (patient records, tokens, the NFC keyring) unless the endpoint sets its own. There is no `Content-Security-Policy`: it would break the Swagger UI at `/docs`, which stays public because the project is open source.
-- **Request body limits**, enforced before any body is parsed: 16 KiB on `/api/v1/login*`, 10 MiB on every other route. A larger body gets `413`.
+- **Request body limits**, enforced before any body is parsed: 16 KiB on `/api/v1/login*` and `/logout`, 10 MiB on `/patients/sync` and the three batch routes (`/emergency-access`, `/nfc-key-versions`, `/nfc-write-metrics`), 1 MiB on every other route. A larger body gets `413`.
+- **No body is read without a session:** a request with a body to any other `/api/v1` route needs an access token that is signed and not expired, or gets `401` before the body is read. Revocation and account state are still checked against the database by each route.
 - **Errors carry no data:** an unexpected error answers `500` with only an `error_id`, and the log line records the exception type, never its message (database errors embed PHI). A `422` keeps the type, location and message of each validation error but drops the echoed input.
 
 ---

@@ -21,6 +21,7 @@ from app.core.rate_limit import limiter
 from app.core.request_limits import BodySizeLimitMiddleware
 from app.core.security import report_weak_secret_key_at_startup
 from app.core.security_headers import ALWAYS, NO_STORE, SecurityHeadersMiddleware
+from app.core.session_gate import SessionGateMiddleware
 from app.db.migrations import run_migrations_at_startup
 from app.db.schema_check import report_schema_drift_at_startup
 from app.services.terminology import terminology
@@ -150,6 +151,8 @@ app.state.limiter = limiter
 # slowapi types its handler for RateLimitExceeded; Starlette expects Exception.
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
 app.add_middleware(SlowAPIMiddleware)
+# Inside CORS, so a browser can read the 401 and renew its session.
+app.add_middleware(SessionGateMiddleware)
 
 cors_origins = [origin.strip() for origin in settings.BACKEND_CORS_ORIGINS.split(",") if origin.strip()]
 if cors_origins:

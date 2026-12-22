@@ -38,6 +38,8 @@ How a version is published: [QA & PR Workflow § Releases](docs/development/qa-p
   devices.
 - CI checks the RDA with bundles shaped as the app sends them, and separates HWB's own errors from
   the guide's and from those that only follow from another.
+- A request with a body and no valid session gets its `401` before the body is read, and bodies are
+  limited to 1 MiB except for patient records and batches, which keep 10 MiB.
 
 ## [1.0.0] - 2026-12-16
 
