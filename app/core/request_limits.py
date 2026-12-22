@@ -6,7 +6,8 @@ resolves dependencies — before the rate limiter runs. python-multipart parses 
 crafted ``a;a;a;…`` urlencoded body in quadratic time, so a few MiB blocked the
 event loop for seconds (audit be-v2-dependencias-vulnerables-dos-login-sin-auth).
 A login body is a few hundred bytes; capping it makes that attack cost
-milliseconds. Every other route gets a generous cap that still bounds memory.
+milliseconds. The routes that carry a patient record or a batch get a generous
+cap that still bounds memory; every other body is small.
 """
 
 import json
@@ -14,10 +15,19 @@ from typing import Awaitable, Callable, Dict
 
 from app.core.config import settings
 
-#: Default cap for any request body.
-MAX_BODY_BYTES = 10 * 1024 * 1024
+#: Default cap for a request body.
+MAX_BODY_BYTES = 1024 * 1024
+#: Cap for a whole record (two consent signatures of up to 2 MB each) and for
+#: the batches of up to 5,000 entries. The app never resends after a 413, so
+#: this stays well above what it can send.
+MAX_LARGE_BODY_BYTES = 10 * 1024 * 1024
 #: Cap for the authentication endpoints (form or small JSON bodies).
 MAX_AUTH_BODY_BYTES = 16 * 1024
+
+_LARGE_BODY_PATHS = frozenset(
+    f"{settings.API_V1_STR}/patients/{name}"
+    for name in ("sync", "emergency-access", "nfc-key-versions", "nfc-write-metrics")
+)
 
 Scope = Dict
 Message = Dict
@@ -32,8 +42,10 @@ class _BodyTooLarge(Exception):
 
 def body_limit_for(path: str) -> int:
     """Byte cap for a request path."""
-    if path.startswith(f"{settings.API_V1_STR}/login"):
+    if path.startswith(f"{settings.API_V1_STR}/login") or path == f"{settings.API_V1_STR}/logout":
         return MAX_AUTH_BODY_BYTES
+    if path in _LARGE_BODY_PATHS:
+        return MAX_LARGE_BODY_BYTES
     return MAX_BODY_BYTES
 
 

@@ -17,6 +17,7 @@ from app.core import request_limits
 from app.core.request_limits import (
     MAX_AUTH_BODY_BYTES,
     MAX_BODY_BYTES,
+    MAX_LARGE_BODY_BYTES,
     BodySizeLimitMiddleware,
     body_limit_for,
 )
@@ -277,10 +278,18 @@ def test_batch_uploads_are_capped(model, entry):
 # ---------------------------------------------------------------------------
 
 
-def test_body_limit_is_tight_only_for_login():
+def test_body_limits_are_tight_where_bodies_are_small():
     assert body_limit_for("/api/v1/login/access-token") == MAX_AUTH_BODY_BYTES
     assert body_limit_for("/api/v1/login/refresh") == MAX_AUTH_BODY_BYTES
-    assert body_limit_for("/api/v1/patients/sync") == MAX_BODY_BYTES
+    assert body_limit_for("/api/v1/logout") == MAX_AUTH_BODY_BYTES
+    assert body_limit_for("/api/v1/patients/search") == MAX_BODY_BYTES
+    assert body_limit_for("/api/v1/users/") == MAX_BODY_BYTES
+
+
+@pytest.mark.parametrize("route", ["sync", "emergency-access", "nfc-key-versions", "nfc-write-metrics"])
+def test_records_and_batches_keep_the_large_limit(route):
+    """The app never resends after a 413, so a full record or batch must fit."""
+    assert body_limit_for(f"/api/v1/patients/{route}") == MAX_LARGE_BODY_BYTES
 
 
 def test_oversized_login_form_is_refused_before_parsing(client: TestClient):

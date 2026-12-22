@@ -61,6 +61,13 @@ steps:
       - '1'
       - '--max-instances'
       - '3'
+      # Cloud Run's defaults, written down so a change is deliberate. Bodies
+      # are only read with a session and up to a limit (app/core/session_gate.py
+      # and request_limits.py), which is what keeps 512 MiB enough.
+      - '--memory'
+      - '512Mi'
+      - '--concurrency'
+      - '80'
       # The service runs as its own account, which holds only what the backend
       # needs (docs/infrastructure/gcp-deploy.md § 4). Without this flag Cloud
       # Run uses the Compute Engine default account.
