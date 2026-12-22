@@ -18,7 +18,7 @@ def _engine():
     return create_engine("sqlite://")
 
 
-HEAD = "0015"
+HEAD = "0016"
 
 
 def _upgrade(engine, revision: str) -> None:
@@ -320,3 +320,26 @@ def test_0015_counts_from_zero_in_existing_rows_and_drops_on_downgrade():
         command.downgrade(config, "0014")
     assert "rda_paciente_seq" not in {c["name"] for c in inspect(engine).get_columns("patients")}
     assert _version(engine) == "0014"
+
+
+def test_0016_creates_the_identity_correction_ledger_and_drops_it_on_downgrade():
+    from alembic import command
+
+    engine = _engine()
+    _upgrade(engine, "0015")
+    assert "patient_identity_corrections" not in inspect(engine).get_table_names()
+
+    migrations.upgrade_to_head(engine)
+
+    targets = {
+        fk["referred_table"]
+        for fk in inspect(engine).get_foreign_keys("patient_identity_corrections")
+    }
+    assert targets == {"patients", "users", "organizations"}
+
+    config = migrations.alembic_config()
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0015")
+    assert "patient_identity_corrections" not in inspect(engine).get_table_names()
+    assert _version(engine) == "0015"

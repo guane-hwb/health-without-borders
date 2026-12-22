@@ -6,7 +6,7 @@ PostgreSQL and from the FHIR store, and keep a record of the deletion that holds
 patient.
 
 - **Written:** 2026-12-17, checked against backend `develop` at `3996218`. The SQL was run on
-  PostgreSQL 15 with the migrations up to `0015`, and the FHIR steps against the pilot's Cloud
+  PostgreSQL 15 with the migrations up to `0016`, and the FHIR steps against the pilot's Cloud
   Healthcare API FHIR store, with synthetic data only.
 - **When it is allowed:** the health organization that registered the patient decides whether a
   record is deleted, under the duty to keep clinical records that applies to it. This page says how
@@ -29,7 +29,7 @@ patient.
 
 | Place | What happens |
 |---|---|
-| PostgreSQL | The patient, their access log, their emergency access log and their retired devices are deleted, in one transaction |
+| PostgreSQL | The patient, their access log, their emergency access log, their retired devices and the corrections to their identity are deleted, in one transaction |
 | FHIR store | Every RDA bundle that holds the patient is deleted, with its history |
 | Patient device and guardian devices | Collected and destroyed. Without the server's record they are no longer blocked offline, so an app without connection could still read them |
 | Health workers' phones | Nothing to do: they keep only records not yet synced, and delete them once the backend accepts them |
@@ -67,9 +67,14 @@ UNION ALL
 SELECT 'second guardian device', full_record_json -> 'guardian2Info' ->> 'device_uid' FROM patients WHERE id = :'pid'
 UNION ALL
 SELECT device_role || ' device (retired)', device_uid FROM retired_device_uids WHERE patient_id = :'pid';
+
+-- Documents the patient had before a correction: their RDA bundles carry them.
+SELECT DISTINCT previous -> 'identification' ->> 'documentType' AS document_type,
+                previous -> 'identification' ->> 'documentNumber' AS document_number
+FROM patient_identity_corrections WHERE patient_id = :'pid';
 ```
 
-Write down the document type and number for step 3, and check the devices against what was
+Write down the document type and number for step 3, the former ones too, and check the devices against what was
 collected.
 
 ## 3. Delete the RDA bundles from the FHIR store
@@ -131,6 +136,10 @@ export FHIR_TOKEN="$(gcloud auth print-access-token)"
 python3 find_patient_bundles.py TI 1234567890 > bundles.tsv
 ```
 
+If step 2 listed former documents, run it once for each and add the ids to `bundles.tsv`. A former
+document may have been written by mistake and belong to **another** patient: keep only the bundles
+whose names and date of birth are this patient's.
+
 Check the list: each patient has one RDA-Paciente per background sent and one RDA-Consulta per
 visit.
 
@@ -181,6 +190,7 @@ DELETE FROM emergency_access_log WHERE patient_uid IN (
 );
 DELETE FROM patient_access_log WHERE patient_id = :'pid';
 DELETE FROM retired_device_uids WHERE patient_id = :'pid';
+DELETE FROM patient_identity_corrections WHERE patient_id = :'pid';
 DELETE FROM patients WHERE id = :'pid';
 -- The last line must say DELETE 1. Then type COMMIT; (or ROLLBACK; if anything looks wrong).
 ```
@@ -188,7 +198,7 @@ DELETE FROM patients WHERE id = :'pid';
 - The emergency accesses are matched as the API matches them: by the patient device UID, current or
   retired (`list_emergency_access` in `app/services/access_log_service.py`).
 - The tables have no `ON DELETE` rule: PostgreSQL refuses to delete the patient while a row of
-  `patient_access_log` or `retired_device_uids` points to it, so a missed step fails instead of
+  `patient_access_log`, `retired_device_uids` or `patient_identity_corrections` points to it, so a missed step fails instead of
   leaving rows behind.
 - **The access log is kept** in the deletion record, as the two CSV files, without the patient's
   identity (project decision, 2026-12-17).

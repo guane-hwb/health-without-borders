@@ -16,6 +16,7 @@ from app.db.models import (
     EmergencyAccessLog,
     Patient,
     PatientAccessLog,
+    PatientIdentityCorrection,
     RetiredDeviceUid,
     User,
 )
@@ -151,3 +152,26 @@ def list_device_changes(
             RetiredDeviceUid.retired_at.desc(), RetiredDeviceUid.id
         ).limit(min(limit, MAX_ACCESS_LOG_ROWS))
     ]
+
+
+def list_identity_corrections(
+    db: Session,
+    *,
+    patient_id: str,
+    actor_organization_id: Optional[str] = None,
+    limit: int = MAX_ACCESS_LOG_ROWS,
+) -> list[PatientIdentityCorrection]:
+    """
+    Corrections to who the patient is, newest first. With
+    ``actor_organization_id``, only those made by that organization's users.
+    """
+    query = db.query(PatientIdentityCorrection).filter(
+        PatientIdentityCorrection.patient_id == patient_id
+    )
+    if actor_organization_id is not None:
+        query = query.filter(PatientIdentityCorrection.organization_id == actor_organization_id)
+    return (
+        query.order_by(PatientIdentityCorrection.corrected_at.desc(), PatientIdentityCorrection.id)
+        .limit(min(limit, MAX_ACCESS_LOG_ROWS))
+        .all()
+    )

@@ -78,6 +78,7 @@ nav:
     - Software Bill of Materials: compliance/sbom.md
     - Extracting Non-PII Data: compliance/non-pii-data-extraction.md
     - Technical Privacy Facts: compliance/privacy-facts.md
+    - Correcting a Patient's Identity: compliance/identity-correction.md
     - Deleting a Patient: compliance/patient-deletion.md
     - Content and Harassment Policy: compliance/content-and-harassment-policy.md
     - SDG Targets: compliance/sdg-targets.md

@@ -164,7 +164,23 @@ organization, the reporting build (`app_version`, from `X-App-Version`) and
 content. Rows older than `NFC_WRITE_METRIC_RETENTION_DAYS` (365) are deleted.
 See [NFC Write Metrics](nfc-write-metrics.md).
 
-### 2.8. Standard Clinical Catalogs
+### 2.8. Identity Corrections (`patient_identity_corrections`)
+
+Append-only ledger of the corrections to who a patient is (migration `0016`), one row per correction. `previous` and `corrected` hold personal data: the API never returns them, and they are deleted with the patient.
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `id` | Varchar | PK, UUID v4 | |
+| `patient_id` | Varchar | FK, Not Null, Index | Patient whose identity was corrected. |
+| `actor_id` | Varchar | FK, Not Null, Index | `org_admin` who corrected it. |
+| `organization_id` | Varchar | FK, Not Null, Index | Their organization at the time. |
+| `reason` | Varchar | Not Null | Why. |
+| `previous` | JSON | Not Null | Identity fields of `patientInfo` before. |
+| `corrected` | JSON | Not Null | The same fields after. |
+| `record_version` | Integer | Not Null | `record_version` the correction produced. |
+| `corrected_at` | DateTime (tz) | Not Null, Index | Server time. |
+
+### 2.9. Standard Clinical Catalogs
 
 There are no catalog tables (the former `catalog_vaccines` and `catalog_cie10` were removed). The ICD catalogs used to validate the codes the LLM suggests are JSON files loaded into memory at startup: `app/data/icd10_codes.json` and `app/data/icd11_codes.json` (WHO ICD; source, languages and license status in `THIRD_PARTY_NOTICES.md` and [AI Integration](../architecture/ai-integration.md) § 5). Vaccine codes are stored as the app sends them (CVX); statistics group them after normalizing (`03` and `3` are one vaccine), but there is no vaccine catalog on the server.
 
@@ -180,7 +196,7 @@ Every `User` belongs to an `Organization`, but **patient records do not**. A pat
 1. `frontend_patient_id` — this device's own prior record. Covers re-syncs and device replacement (where the incoming `device_uid` is new).
 2. `device_uid` — the hardware tag. A different organization scanning the same child's device resolves to the existing record and **merges** into it, instead of colliding on the unique `device_uid`. Visits are combined by `encounterIdentifier`, so neither organization's visits are lost.
 
-**Identity guard.** When the match comes from the tag (the payload's `patientId` is not the stored record's), the patient device UID alone proves nothing — any NFC phone can read it. The payload must be the same child: if the stored patient has a real identity document, the incoming number must match it (an empty one is refused); if it has none, or a placeholder type (`AS`/`MS`/`SI`), birth date, first name and first surname must match. Otherwise the sync is refused with `409 identity_mismatch`. Even when it matches, a tag-resolved sync may add visits and vaccinations but **cannot change the guardians or their devices** (a guardian device UID is what the scan of a minor's patient device requires; it is a check, not a second factor — see security.md § 2.2); the response reports `guardians_not_changed_by_tag_resolved_sync`. This relies on the operating assumption that **a physical patient device is never reassigned from one child to another**.
+**Identity guard.** When the match comes from the tag (the payload's `patientId` is not the stored record's), the patient device UID alone proves nothing — any NFC phone can read it. The payload must be the same child: if the stored patient has a real identity document, the incoming number must match it (an empty one is refused); if it has none, or a placeholder type (`AS`/`MS`/`SI`), birth date, first name and first surname must match. An identity the patient had before a correction counts too: a chip not written since still says it. Otherwise the sync is refused with `409 identity_mismatch`. Even when it matches, a tag-resolved sync may add visits and vaccinations but **cannot change the guardians or their devices** (a guardian device UID is what the scan of a minor's patient device requires; it is a check, not a second factor — see security.md § 2.2); the response reports `guardians_not_changed_by_tag_resolved_sync`. This relies on the operating assumption that **a physical patient device is never reassigned from one child to another**.
 
 **Stale payloads.** A sync that still carries a patient or guardian device UID already present in `retired_device_uids` is an offline copy from before a replacement. It keeps the stored patient device and guardians, merges allergies and background lists as a union (nothing stored is dropped), adds its new visits/vaccinations, and reports `stale_payload_retired_device_uid` in `conflicts`. A retired patient device UID can never be bound to a new patient (`409 device_retired`). A copy that sends `baseVersion` lower than `record_version` is treated the same way (`stale_payload_base_version`), unless it says the same as the stored record about everything the rule protects (patient device, guardians, allergies, background): then nothing would be lost either way, which is what a retry looks like when the first attempt was saved but its answer never reached the device.
 
@@ -188,7 +204,7 @@ Every `User` belongs to an `Organization`, but **patient records do not**. A pat
 
 **Copies without `baseVersion`.** An app build from before 2026-10-06, or a copy rebuilt from a guardian device written before the record had a version, syncs an existing record without `baseVersion`, so the server cannot tell an old copy from a fresh one. If the payload would remove something from the declarative lists (an allergy, chronic condition, family history item or medication, or empty a background note), those lists become the union of both sides and `conflicts` gets `missing_base_version`. Since 2026-11 (backend audit `be-nov26-copia-sin-baseversion-borra-alergias`): before, "last write wins" let an old offline copy erase an allergy recorded since. What the payload adds is taken, and its devices and guardians follow the usual rules. A copy that removes nothing is applied as before. Each such sync logs `Sync without baseVersion app_version=…`, to see when the field can be made mandatory.
 
-**Identity edits.** Names, birth date, sex and identity document of a stored patient never change by sync (§ 3.1). A payload that says otherwise gets `identity_edit_not_applied` in `conflicts`, and the stored record comes back in `record`, instead of the correction being dropped without a word; the log names the fields, never the values. A field the payload leaves empty is not an edit (a copy rebuilt from a device may lack the second names); names compare without accents, case or extra spaces, the document number without separators. There is no way yet to correct a stored identity: that is a product decision.
+**Identity edits.** Names, birth date, sex and identity document of a stored patient never change by sync (§ 3.1). A payload that says otherwise gets `identity_edit_not_applied` in `conflicts`, and the stored record comes back in `record`, instead of the correction being dropped without a word; the log names the fields, never the values. A field the payload leaves empty is not an edit (a copy rebuilt from a device may lack the second names); names compare without accents, case or extra spaces, the document number without separators. The `org_admin` of the organization that registered the patient corrects a stored identity with `POST /patients/identity-correction` (decided 2026-12-22; [how](../compliance/identity-correction.md)). It writes the record, its relational columns and a row of `patient_identity_corrections` in one transaction, under the patient's row lock, with the same duplicate check as a registration.
 
 **Certified blood type.** `patientInfo.isBloodTypeCertified` says whether the blood type comes from an exam or only from what the guardian said (requested by the app team, 2026-11-17). It lives in `full_record_json`, and `/scan` and `/search` return it (`false` for records stored before the field). Once it is true, no sync changes `bloodType` or makes the flag false again, not even another certified value: that is the product decision of 2026-11-17, and there is no way yet to correct a certification made by mistake. A payload that tries gets `blood_type_certified_not_changed` in `conflicts` and the stored record in `record`. An empty blood type is not an edit, and neither is a payload without the flag, which app builds from before it cannot send. The rule runs next to the identity rule, before the merge, so it holds for stale copies, copies without `baseVersion` and copies found by the patient device. A certified value must be one of the eight ABO/Rh groups the app offers, and is stored in that form (`" ab+ "` becomes `AB+`). An uncertified one stays free text, as before. The flag is not in the RDA, so it is left out of `background_data_hash` and adding it resent no RDA-Paciente.
 
@@ -252,15 +268,16 @@ Deactivation (`PATCH` with `is_active: false`) is the way to retire a user or an
 | `POST /patients/sync` | ❌ | ❌ | ✅ Full record | ✅ All but new visits¹ |
 | `POST /patients/search` | ❌ | ✅ | ✅ Global | ✅ Global |
 | `GET /patients/retired-devices` | ❌ | ✅ | ✅ Global | ✅ Global |
+| `POST /patients/identity-correction` | ❌ | ✅ Patients their org registered | ❌ | ❌ |
 
 ¹ A `nurse` cannot add a visit the server does not hold yet (`403`). Everything else in the record — vaccinations, allergies, background, guardians, demographics — a nurse can add or change, as a doctor can.
 
 > Patients are global — any authenticated professional from any organization
 > can read and update any patient. The `organization_id` on the patient record
-> tracks who originally registered them (traceability), not access control.
+> tracks who originally registered them (traceability), not access control, except to correct the patient's identity.
 
 ### 4.4. Design Rationale
 
 - **`superadmin` has zero clinical access.** It is a platform administrator role. It cannot read, create, or modify any patient record.
-- **`org_admin` manages staff.** It provisions and lists `doctor`/`nurse` users within its organization and has no access to the `sync` (write) path. Per § 4.3, the current code does grant `org_admin` read access to patients via `scan` and `search`.
+- **`org_admin` manages staff.** It provisions and lists `doctor`/`nurse` users within its organization and has no access to the `sync` (write) path. It can only correct the identity of a patient its organization registered. Per § 4.3, the current code does grant `org_admin` read access to patients via `scan` and `search`.
 - **Patient data is global, not tenant-scoped.** Patient reads and writes (`scan`, `search`, `sync`) are intentionally *not* filtered by `current_user.organization_id` — any authenticated clinician can reach any patient. Tenant scoping applies only to the **Organizations** and **Users** administration endpoints, where each `org_admin` is confined to its own organization. Cross-organization access to a patient record is therefore expected behavior, not a vulnerability.

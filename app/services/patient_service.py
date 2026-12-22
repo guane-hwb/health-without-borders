@@ -18,8 +18,13 @@ from app.core.text_normalizer import (
     text_matches,
 )
 from app.db.errors import violates
-from app.db.models import Patient, RetiredDeviceUid
-from app.schemas.patient import UNKNOWN_NATIONALITY_CODE, PatientFullRecord, PatientInfo
+from app.db.models import Patient, PatientIdentityCorrection, RetiredDeviceUid
+from app.schemas.patient import (
+    UNKNOWN_NATIONALITY_CODE,
+    IdentityCorrectionRequest,
+    PatientFullRecord,
+    PatientInfo,
+)
 from app.services.iso3166 import to_alpha3
 from app.services.record_merger import drops_declarative_items, merge_patient_records
 
@@ -74,6 +79,22 @@ class InvalidPatientDataError(Exception):
     so the API layer maps this to a ``422`` rather than a ``500`` that the app
     would retry forever.
     """
+
+
+class PatientNotFoundError(Exception):
+    """No patient has that ``patientId``. The API layer answers ``404``."""
+
+
+class OtherOrganizationError(Exception):
+    """The patient was registered by another organization (``403``)."""
+
+
+class RecordChangedError(Exception):
+    """The record changed since the caller read it (``409``)."""
+
+
+class IdentityUnchangedError(Exception):
+    """The correction says what the record already says (``409``)."""
 
 
 class DuplicateIdentityError(Exception):
@@ -403,9 +424,9 @@ def _ensure_identity_available(
     Guard against registering the same person twice under different patient devices.
 
     Raises ``DuplicateIdentityError`` if the identity document (type + number)
-    already belongs to another patient record. Only the creation path needs
-    this: on update the identification block is immutable, so an existing
-    record can never take over someone else's document.
+    already belongs to another patient record. The creation path and
+    ``correct_patient_identity`` need this: a sync never changes the
+    identification block of an existing record.
 
     Placeholder document types (``UNIDENTIFIED_DOCUMENT_TYPES``) are skipped —
     their numbers are assigned locally at registration and say nothing about who
@@ -802,6 +823,32 @@ def _same_person(existing: Patient, patient_in: PatientFullRecord) -> bool:
     )
 
 
+def _was_same_person(db: Session, existing: Patient, patient_in: PatientFullRecord) -> bool:
+    """
+    Whether the payload carries an identity ``existing`` had before a correction.
+
+    A chip or a phone that has not heard of the correction still says the old
+    document. Refusing it would leave its visits out for good; the old identity
+    it brings is not applied (RULE 1).
+    """
+    corrections = db.query(PatientIdentityCorrection.previous).filter(
+        PatientIdentityCorrection.patient_id == existing.id
+    )
+    for (previous,) in corrections:
+        document = previous.get("identification") or {}
+        dob = previous.get("dob")
+        former = Patient(
+            document_type=document.get("documentType"),
+            document_number=document.get("documentNumber"),
+            first_name=previous.get("firstName"),
+            last_name=previous.get("firstLastName"),
+            birth_date=date.fromisoformat(dob) if dob else None,
+        )
+        if _same_person(former, patient_in):
+            return True
+    return False
+
+
 #: ``create_or_update_patient`` without ``expected_patient_id``: no check.
 _ANY_PATIENT = object()
 
@@ -869,8 +916,10 @@ def check_sync_admissible(db: Session, patient_in: PatientFullRecord) -> None:
             )
         return
 
-    if existing.frontend_patient_id != patient_in.patientId and not _same_person(
-        existing, patient_in
+    if (
+        existing.frontend_patient_id != patient_in.patientId
+        and not _same_person(existing, patient_in)
+        and not _was_same_person(db, existing, patient_in)
     ):
         raise IdentityMismatchError(
             "This device tag is registered to a patient with a different identity."
@@ -1050,7 +1099,9 @@ def create_or_update_patient(
         and existing_patient.frontend_patient_id != patient_in.patientId
     )
     if existing_patient is not None and resolved_by_tag:
-        if not _same_person(existing_patient, patient_in):
+        if not _same_person(existing_patient, patient_in) and not _was_same_person(
+            db, existing_patient, patient_in
+        ):
             logger.warning(
                 "Sync tag identity mismatch existing_ref=%s device=%s",
                 safe_patient_ref(existing_patient.id),
@@ -1358,3 +1409,99 @@ def create_or_update_patient(
         db.refresh(db_patient)
         # New patient: no synced encounters, empty hash, not sent
         return db_patient, [], "", False
+
+
+def correct_patient_identity(
+    db: Session,
+    correction: IdentityCorrectionRequest,
+    *,
+    org_id: str,
+    actor_user_id: str,
+) -> tuple[Patient, PatientFullRecord, list[str]]:
+    """
+    Correct who a stored patient is, and record who did it and why.
+
+    The only path that changes the identity block, which ``/sync`` protects
+    (RULE 1). It touches nothing else: visits, vaccines, allergies, guardians
+    and devices stay. The record, its relational columns and the ledger row
+    commit together, under the patient's row lock, so a simultaneous sync is
+    merged before or after, never lost.
+
+    Only the organization that registered the patient may do it, as with a
+    deletion (docs/compliance/patient-deletion.md).
+
+    Returns the patient, its record as validated, and the fields that changed.
+    """
+    by_patient_id = db.query(Patient).filter(Patient.frontend_patient_id == correction.patientId)
+    patient = by_patient_id.filter(Patient.organization_id == org_id).with_for_update().first()
+    if patient is None:
+        if by_patient_id.first() is None:
+            raise PatientNotFoundError("Patient not found.")
+        raise OtherOrganizationError("The patient was registered by another organization.")
+    if patient.record_version != correction.recordVersion:
+        raise RecordChangedError("The record changed since it was read.")
+
+    record = copy.deepcopy(patient.full_record_json or {})
+    info = record.setdefault("patientInfo", {})
+    identity = correction.identity
+    corrected = identity.model_dump(mode="json")
+    previous = {field: info.get(field) for field in corrected}
+    changed = changed_identity_fields(previous, corrected)
+    if not changed:
+        raise IdentityUnchangedError("The record already has this identity.")
+
+    info.update(corrected)
+    # Before anything is written: a record that does not validate cannot be read
+    # back nor turned into an RDA.
+    model = PatientFullRecord.model_validate(record)
+
+    document = identity.identification
+    if (document.documentType.value, normalize_document_number(document.documentNumber)) != (
+        patient.document_type, normalize_document_number(patient.document_number)
+    ):
+        _ensure_identity_available(
+            db,
+            document.documentType.value,
+            document.documentNumber,
+            exclude_patient_id=patient.id,
+        )
+
+    patient.full_record_json = record
+    patient.document_type = document.documentType.value
+    patient.document_number = document.documentNumber
+    patient.first_name = identity.firstName
+    patient.last_name = identity.firstLastName
+    patient.second_last_name = identity.secondLastName
+    patient.birth_date = identity.dob
+    patient.biological_sex = identity.biologicalSex.value
+    patient.record_version += 1
+    db.add(
+        PatientIdentityCorrection(
+            patient_id=patient.id,
+            actor_id=actor_user_id,
+            organization_id=org_id,
+            reason=correction.reason,
+            previous=previous,
+            corrected=corrected,
+            record_version=patient.record_version,
+        )
+    )
+    db.commit()
+    db.refresh(patient)
+    # Field names only: the values are PHI.
+    logger.info(
+        "Patient identity corrected patient=%s fields=%s",
+        safe_patient_ref(patient.id),
+        ",".join(changed),
+    )
+    return patient, model, changed
+
+
+def changed_identity_fields(previous: dict, corrected: dict) -> list[str]:
+    """
+    The identity fields whose value differs. Compared as written, so an accent
+    or a dash can be corrected; no second name is the same as an empty one.
+    """
+    return [
+        field for field, value in corrected.items() if (previous.get(field) or None) != value
+    ]
