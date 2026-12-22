@@ -187,6 +187,14 @@ class Patient(Base):
         comment="Whether the RDA-Paciente bundle has been sent at least once"
     )
 
+    rda_paciente_seq: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0"),
+        comment=(
+            "RDA-Paciente bundles the FHIR Store has accepted; part of the next "
+            "one's id, so a background that returns to an earlier state is a new document"
+        ),
+    )
+
     fhir_delivery_claimed_until: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True,
         comment=(
@@ -721,3 +729,51 @@ class PatientAccessLog(Base):
             f"actor_id={self.actor_id}, channel={self.channel})>"
         )
 
+
+class PatientIdentityCorrection(Base):
+    """
+    Append-only ledger of the corrections to who a patient is.
+
+    ``/sync`` never changes a stored identity. An org_admin corrects one with
+    ``/patients/identity-correction``, and each correction writes one row here in
+    the same transaction: who, when, why, and the identity before and after.
+
+    ``previous`` and ``corrected`` hold personal data. The API never returns
+    them; they are deleted with the patient (docs/compliance/patient-deletion.md).
+    """
+    __tablename__ = "patient_identity_corrections"
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, index=True,
+        default=lambda: str(uuid.uuid4()),
+    )
+    patient_id: Mapped[str] = mapped_column(
+        String, ForeignKey("patients.id"), nullable=False, index=True,
+        comment="Server id of the patient whose identity was corrected",
+    )
+    actor_id: Mapped[str] = mapped_column(
+        String, ForeignKey("users.id"), nullable=False, index=True,
+        comment="Authenticated org_admin who made the correction",
+    )
+    organization_id: Mapped[str] = mapped_column(
+        String, ForeignKey("organizations.id"), nullable=False, index=True,
+        comment="Organization of the actor at the time of the correction",
+    )
+    reason: Mapped[str] = mapped_column(
+        String, nullable=False, comment="Why the identity was corrected",
+    )
+    previous: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, comment="Identity fields of patientInfo before the correction",
+    )
+    corrected: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, comment="Identity fields of patientInfo after the correction",
+    )
+    record_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, comment="record_version the correction produced",
+    )
+    corrected_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True,
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+        comment="Server time of the correction",
+    )

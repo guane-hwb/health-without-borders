@@ -79,7 +79,8 @@ These are the same times as [SECURITY.md](https://github.com/guane-hwb/health-wi
 
 **In the product:**
 
-- A health worker corrects a record by editing it and syncing it.
+- A health worker corrects a record by editing it and syncing it. The patient's identity is corrected
+  by an administrator ([Correcting a Patient's Identity](identity-correction.md)).
 - Inappropriate content is **corrected or redacted in the field where it is**; the patient's record
   is not deleted. A whole record is deleted only at the organization's request, following
   [Deleting a Patient](patient-deletion.md).

@@ -150,14 +150,12 @@ def test_an_unused_field_does_not_resend_the_rda_paciente():
     assert compute_background_hash(before_dump) == compute_background_hash(after)
 
 
-def test_a_written_relationship_resends_the_rda_paciente():
-    """The guardians stay in background_data_hash, although the RDA no longer
-    carries them: dropping them would change every stored hash and resend an
-    RDA-Paciente for every patient."""
+def test_a_change_in_a_guardian_does_not_resend_the_rda_paciente():
+    """The RDA carries no guardian: another one would be the same document."""
     base = PatientFullRecord.model_validate(
         _payload({"relationship": "05", "relationshipOther": "Vecino"})
     ).model_dump(mode="json")
     changed = deepcopy(base)
     changed["guardianInfo"]["relationshipOther"] = "Madrina"
 
-    assert compute_background_hash(base) != compute_background_hash(changed)
+    assert compute_background_hash(base) == compute_background_hash(changed)

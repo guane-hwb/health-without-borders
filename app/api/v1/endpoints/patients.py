@@ -17,6 +17,9 @@ from app.core.errors import (
     GUARDIAN_MISMATCH,
     GUARDIAN_REQUIRED,
     IDENTITY_MISMATCH,
+    IDENTITY_UNCHANGED,
+    OTHER_ORGANIZATION,
+    RECORD_CHANGED,
     STORED_RECORD_INVALID,
     SYNC_IN_PROGRESS,
     ApiError,
@@ -48,6 +51,9 @@ from app.schemas.patient import (
     CodeSource,
     DeviceChangeView,
     EmergencyAccessView,
+    IdentityCorrectionRequest,
+    IdentityCorrectionResponse,
+    IdentityCorrectionView,
     PatientAccessEntry,
     PatientAccessQuery,
     PatientAccessResponse,
@@ -65,6 +71,7 @@ from app.services.access_log_service import (
     SYNC,
     list_device_changes,
     list_emergency_access,
+    list_identity_corrections,
     list_patient_access,
     record_patient_access,
 )
@@ -93,10 +100,16 @@ from app.services.patient_service import (
     DeviceUidConflictError,
     DuplicateIdentityError,
     IdentityMismatchError,
+    IdentityUnchangedError,
     InvalidPatientDataError,
+    OtherOrganizationError,
+    PatientNotFoundError,
+    RecordChangedError,
+    changed_identity_fields,
     check_sync_admissible,
     claim_fhir_delivery,
     compute_background_hash,
+    correct_patient_identity,
     create_or_update_patient,
     find_patient_strict,
     get_patient_by_device_uid,
@@ -559,6 +572,101 @@ def _family_history_jobs(background, stored_background: dict) -> list[_LlmJob]:
     return jobs
 
 
+async def _deliver_rda(
+    db: Session,
+    patient_id: str,
+    record: PatientFullRecord,
+    background_hash: str,
+    state: tuple[list[str], Optional[str], bool],
+) -> str:
+    """
+    Send the RDA bundles of a stored record the FHIR Store does not have yet,
+    record what it accepted, and return the ``fhir_status`` for the response.
+
+    ``state`` is what the store has, as the caller read it: the encounters sent,
+    the background hash and whether an RDA-Paciente was ever sent.
+    """
+    def build_bundles(synced_ids, last_bg_hash, paciente_sent, paciente_seq=0):
+        # background_data_hash is the hash the FHIR Store last accepted.
+        return convert_to_fhir_rda(
+            record,
+            synced_encounter_ids=synced_ids,
+            rda_paciente_already_sent=paciente_sent,
+            background_data_changed=paciente_sent and last_bg_hash != background_hash,
+            background_hash=background_hash,
+            rda_paciente_seq=paciente_seq,
+        )
+
+    fhir_bundles, new_encounter_ids = build_bundles(*state)
+    claimed = False
+    delivering_elsewhere = False
+    if fhir_bundles:
+        # Only one /sync at a time sends this patient's bundles. The state
+        # read under the claim may already hold what an overlapping request
+        # delivered, so the delta is computed again from it.
+        claim = await asyncio.to_thread(claim_fhir_delivery, db, patient_id)
+        if claim is None:
+            delivering_elsewhere = True
+            logger.info(
+                "Patient sync FHIR delivery in progress elsewhere patient_ref=%s",
+                mask_id(patient_id),
+            )
+            fhir_bundles, new_encounter_ids = [], []
+        else:
+            claimed = True
+            fhir_bundles, new_encounter_ids = build_bundles(*claim)
+    logger.debug("Generated %d FHIR RDA Bundle(s) (delta)", len(fhir_bundles))
+    # RDA-Paciente, when generated, is first; then one RDA-Consulta per id.
+    bundle_kinds = [None] * (len(fhir_bundles) - len(new_encounter_ids)) + new_encounter_ids
+
+    # Do not hold a pooled connection while waiting on the FHIR Store.
+    await asyncio.to_thread(db.rollback)
+
+    # Send each Bundle to the configured FHIR Store. A request that found
+    # another one sending reports it as not delivered yet: the app keeps the
+    # row pending and its next attempt finds the bundles recorded.
+    if delivering_elsewhere:
+        fhir_status = "in_progress"
+    else:
+        fhir_status = "success" if not fhir_bundles else "unknown"
+    accepted_encounter_ids: list[str] = []
+    sent_background_hash = None
+    rda_paciente_unconfirmed = False
+    for i, (bundle, encounter_id) in enumerate(zip(fhir_bundles, bundle_kinds)):
+        result = await asyncio.to_thread(fhir_backend.send_bundle, bundle)
+        bundle_status = result.get("status", "unknown")
+
+        if bundle_status != "success":
+            logger.warning(
+                "Patient sync FHIR warning patient_ref=%s bundle=%d status=%s",
+                mask_id(patient_id),
+                i,
+                bundle_status,
+            )
+            fhir_status = bundle_status
+            rda_paciente_unconfirmed |= encounter_id is None
+            continue
+        if fhir_status == "unknown":
+            fhir_status = "success"
+        if encounter_id is None:
+            sent_background_hash = background_hash
+        else:
+            accepted_encounter_ids.append(encounter_id)
+        logger.info(
+            "Patient sync FHIR success patient_ref=%s bundle=%d",
+            mask_id(patient_id), i
+        )
+
+    # Record every accepted bundle, even if another one failed, and give
+    # the claim back.
+    await asyncio.to_thread(
+        record_fhir_delivery,
+        db, patient_id, accepted_encounter_ids, sent_background_hash,
+        claimed, rda_paciente_unconfirmed,
+    )
+    return fhir_status
+
+
 @router.post("/sync", response_model=PatientSyncResponse, status_code=status.HTTP_201_CREATED)
 async def sync_patient(
     patient_data: PatientSyncRecord,
@@ -777,82 +885,10 @@ async def sync_patient(
             channel=SYNC,
         )
 
-        def build_bundles(synced_ids, last_bg_hash, paciente_sent):
-            # background_data_hash is the hash the FHIR Store last accepted.
-            return convert_to_fhir_rda(
-                rda_source,
-                synced_encounter_ids=synced_ids,
-                rda_paciente_already_sent=paciente_sent,
-                background_data_changed=paciente_sent and last_bg_hash != current_bg_hash,
-                background_hash=current_bg_hash,
-            )
-
-        fhir_bundles, new_encounter_ids = build_bundles(
-            synced_encounter_ids, old_bg_hash, rda_paciente_sent
-        )
-        claimed = False
-        delivering_elsewhere = False
-        if fhir_bundles:
-            # Only one /sync at a time sends this patient's bundles. The state
-            # read under the claim may already hold what an overlapping request
-            # delivered, so the delta is computed again from it.
-            claim = await asyncio.to_thread(claim_fhir_delivery, db, saved_patient_id)
-            if claim is None:
-                delivering_elsewhere = True
-                logger.info(
-                    "Patient sync FHIR delivery in progress elsewhere patient_ref=%s",
-                    mask_id(saved_patient_id),
-                )
-                fhir_bundles, new_encounter_ids = [], []
-            else:
-                claimed = True
-                fhir_bundles, new_encounter_ids = build_bundles(*claim)
-        logger.debug("Generated %d FHIR RDA Bundle(s) (delta)", len(fhir_bundles))
-        # RDA-Paciente, when generated, is first; then one RDA-Consulta per id.
-        bundle_kinds = [None] * (len(fhir_bundles) - len(new_encounter_ids)) + new_encounter_ids
-
-        # Do not hold a pooled connection while waiting on the FHIR Store.
-        await asyncio.to_thread(db.rollback)
-
-        # 3. Send each Bundle to the configured FHIR Store. A request that found
-        # another one sending reports it as not delivered yet: the app keeps the
-        # row pending and its next attempt finds the bundles recorded.
-        if delivering_elsewhere:
-            fhir_status = "in_progress"
-        else:
-            fhir_status = "success" if not fhir_bundles else "unknown"
-        accepted_encounter_ids: list[str] = []
-        sent_background_hash = None
-        for i, (bundle, encounter_id) in enumerate(zip(fhir_bundles, bundle_kinds)):
-            result = await asyncio.to_thread(fhir_backend.send_bundle, bundle)
-            bundle_status = result.get("status", "unknown")
-
-            if bundle_status != "success":
-                logger.warning(
-                    "Patient sync FHIR warning patient_ref=%s bundle=%d status=%s",
-                    mask_id(saved_patient_id),
-                    i,
-                    bundle_status,
-                )
-                fhir_status = bundle_status
-                continue
-            if fhir_status == "unknown":
-                fhir_status = "success"
-            if encounter_id is None:
-                sent_background_hash = current_bg_hash
-            else:
-                accepted_encounter_ids.append(encounter_id)
-            logger.info(
-                "Patient sync FHIR success patient_ref=%s bundle=%d",
-                mask_id(saved_patient_id), i
-            )
-
-        # 4. Record every accepted bundle, even if another one failed, and give
-        # the claim back.
-        await asyncio.to_thread(
-            record_fhir_delivery,
-            db, saved_patient_id, accepted_encounter_ids, sent_background_hash,
-            claimed,
+        # 3. Send what the FHIR Store does not have yet.
+        fhir_status = await _deliver_rda(
+            db, saved_patient_id, rda_source, current_bg_hash,
+            (synced_encounter_ids, old_bg_hash, rda_paciente_sent),
         )
 
         # The server kept part of its own copy: send it back, so the device
@@ -1066,6 +1102,122 @@ async def search_patient(
         reason=criteria.access_reason,
     )
     return record
+
+
+@router.post(
+    "/identity-correction",
+    response_model=IdentityCorrectionResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def correct_identity(
+    body: IdentityCorrectionRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Correct who a stored patient is: names, birth date, sex or document.
+
+    `/sync` never changes them (`identity_edit_not_applied`); this is the only
+    way. Nothing else in the record changes.
+
+    **Body:** `patientId` and `recordVersion` as `/search` returned them, the
+    `reason` (10 to 500 characters) and the whole `identity` as it must read
+    after the correction, with the second names as `null` if there are none.
+
+    **What it does:** saves the identity, keeps who corrected it, when, why and
+    the values before and after, and sends the new RDA-Paciente. RDA documents
+    already sent keep the identity they were issued with. `/access-log` lists
+    the corrections, without the values.
+
+    **What it cannot do:** the patient and guardian devices hold the old
+    identity until the app writes them again. A copy that still carries it
+    syncs its visits, and its identity is not applied.
+
+    **Allowed roles:** `org_admin` of the organization that registered the
+    patient.
+
+    **Responses:**
+    - `200`: Corrected.
+    - `403`: Caller is not `org_admin`, or (`other_organization`) another
+      organization registered the patient.
+    - `404`: No patient with that `patientId`.
+    - `409`: `duplicate_identity` (another patient has that document),
+      `record_changed` (search again) or `identity_unchanged`.
+    - `422`: Missing reason, or a missing or invalid field.
+    """
+    actor_id = current_user.id
+    actor_org_id = current_user.organization_id
+    if current_user.role != UserRole.org_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access Denied: Only organization administrators can correct an identity.",
+        )
+
+    try:
+        patient, record, changed = await asyncio.to_thread(
+            correct_patient_identity, db, body, org_id=actor_org_id, actor_user_id=actor_id
+        )
+    except PatientNotFoundError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Patient not found.")
+    except OtherOrganizationError:
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN,
+            "Only the organization that registered the patient can correct their identity.",
+            code=OTHER_ORGANIZATION,
+        )
+    except RecordChangedError:
+        raise ApiError(
+            status.HTTP_409_CONFLICT,
+            "The record changed since it was read. Search for the patient again.",
+            code=RECORD_CHANGED,
+        )
+    except IdentityUnchangedError:
+        raise ApiError(
+            status.HTTP_409_CONFLICT,
+            "The record already has this identity.",
+            code=IDENTITY_UNCHANGED,
+        )
+    except DuplicateIdentityError:
+        raise ApiError(
+            status.HTTP_409_CONFLICT,
+            "A patient is already registered with this identity document.",
+            code=DUPLICATE_IDENTITY,
+        )
+    except ValidationError:
+        logger.error(
+            "Identity correction on a stored record that does not validate patient_ref=%s",
+            mask_id(body.patientId),
+        )
+        raise ApiError(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "The stored record could not be read; the error was logged.",
+            code=STORED_RECORD_INVALID,
+        ) from None
+
+    record_version = patient.record_version
+    logger.info(
+        "Patient identity correction actor_id=%s org_id=%s patient_ref=%s",
+        actor_id,
+        actor_org_id,
+        mask_id(patient.id),
+    )
+    fhir_status = await _deliver_rda(
+        db,
+        patient.id,
+        record,
+        compute_background_hash(patient.full_record_json or {}),
+        (
+            list(patient.synced_encounter_ids or []),
+            patient.background_data_hash,
+            patient.rda_paciente_sent,
+        ),
+    )
+    return IdentityCorrectionResponse(
+        status="success",
+        record_version=record_version,
+        changed_fields=changed,
+        fhir_status=fhir_status,
+    )
 
 
 @router.get(
@@ -1648,6 +1800,9 @@ async def get_patient_access_log(
     replace the minor's devices, because the device-loss flow needs it; this is
     how such a change is seen.
 
+    `identity_corrections` lists the corrections to the patient's identity: who,
+    when, why and which fields, without the values.
+
     Identify the patient by server `patient_id` or by the patient device's current
     `device_uid`, in the body (never the URL).
 
@@ -1698,6 +1853,13 @@ async def get_patient_access_log(
         actor_organization_id=scope,
         limit=query.limit,
     )
+    corrections = await asyncio.to_thread(
+        list_identity_corrections,
+        db,
+        patient_id=patient.id,
+        actor_organization_id=scope,
+        limit=query.limit,
+    )
     logger.info(
         "Access log read actor_id=%s patient_ref=%s entries=%d emergency=%d device_changes=%d",
         current_user.id,
@@ -1719,6 +1881,17 @@ async def get_patient_access_log(
                 retired_at=row.retired_at,
             )
             for row, organization_id in changes
+        ],
+        identity_corrections=[
+            IdentityCorrectionView(
+                actor_id=row.actor_id,
+                organization_id=row.organization_id,
+                reason=row.reason,
+                changed_fields=changed_identity_fields(row.previous, row.corrected),
+                record_version=row.record_version,
+                corrected_at=row.corrected_at,
+            )
+            for row in corrections
         ],
     )
 

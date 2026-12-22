@@ -19,19 +19,21 @@ CHANGELOG v3.0 (Postman-verified full conformity):
 
 import logging
 import uuid as _uuid
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from enum import Enum
-from typing import Any, List, Optional
+from typing import Annotated, Any, List, Optional
 
 from pydantic import (
     AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
+    StringConstraints,
     field_validator,
     model_validator,
 )
 
+from app.core.text_normalizer import normalize_document_number
 from app.services.iso3166 import to_numeric as _iso_to_numeric
 
 logger = logging.getLogger(__name__)
@@ -1070,6 +1072,82 @@ class PatientScanRequest(BaseModel):
     )
 
 
+#: One line of text: no control characters, and not blank.
+_IdentityText = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True, min_length=1, max_length=100, pattern=r"^[^\x00-\x1f\x7f]+$"
+    ),
+]
+
+
+class PatientIdentityFields(BaseModel):
+    """
+    The whole identity as it must read after the correction.
+
+    Every field is required, the second names too (``null`` for none): a field
+    left out by mistake is a 422, not a name erased.
+    """
+    identification: PatientIdentification
+    firstName: _IdentityText
+    secondName: Optional[_IdentityText]
+    firstLastName: _IdentityText
+    secondLastName: Optional[_IdentityText]
+    dob: date
+    biologicalSex: BiologicalSex
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("identification")
+    @classmethod
+    def _document_number_is_usable(cls, value: PatientIdentification) -> PatientIdentification:
+        number = value.documentNumber.strip()
+        if not normalize_document_number(number) or not number.isprintable() or len(number) > 64:
+            raise ValueError("documentNumber must hold letters or digits, up to 64 characters.")
+        return value.model_copy(update={"documentNumber": number})
+
+    @field_validator("dob")
+    @classmethod
+    def _dob_is_possible(cls, value: date) -> date:
+        if not date(1900, 1, 1) <= value <= datetime.now(timezone.utc).date():
+            raise ValueError("dob must be between 1900-01-01 and today.")
+        return value
+
+
+class IdentityCorrectionRequest(BaseModel):
+    """Body of ``POST /patients/identity-correction``."""
+    patientId: str = Field(
+        ..., min_length=1, max_length=MAX_ID_LENGTH,
+        description="patientId of the record, as /search returned it",
+    )
+    recordVersion: int = Field(
+        ..., ge=1,
+        description="recordVersion of the record the administrator is looking at",
+    )
+    reason: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=True, min_length=10, max_length=500, pattern=r"^[^\x00]+$"
+        ),
+    ] = Field(..., description="Why the identity is wrong. Kept with the correction")
+    identity: PatientIdentityFields
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class IdentityCorrectionResponse(BaseModel):
+    status: str
+    record_version: int = Field(..., description="Version of the record after the correction")
+    changed_fields: List[str] = Field(..., description="patientInfo fields that changed")
+    fhir_status: str = Field(
+        ...,
+        description=(
+            "Delivery of the new RDA-Paciente, as in /sync. If it is not 'success' the "
+            "correction is saved all the same and the patient's next /sync sends it"
+        ),
+    )
+
+
 class PatientAccessQuery(BaseModel):
     """Which patient's access ledger to read: server id or current patient device UID."""
     patient_id: Optional[str] = Field(None, min_length=1, max_length=128)
@@ -1117,6 +1195,17 @@ class DeviceChangeView(BaseModel):
     retired_at: datetime
 
 
+class IdentityCorrectionView(BaseModel):
+    """A correction to who the patient is. Field names only, never the values."""
+
+    actor_id: str
+    organization_id: str
+    reason: str
+    changed_fields: List[str]
+    record_version: int
+    corrected_at: datetime
+
+
 class PatientAccessResponse(BaseModel):
     patient_id: str
     entries: List[PatientAccessEntry]
@@ -1128,4 +1217,7 @@ class PatientAccessResponse(BaseModel):
         default_factory=list,
         description="Patient and guardian devices retired from the record (newest first)",
     )
-
+    identity_corrections: List[IdentityCorrectionView] = Field(
+        default_factory=list,
+        description="Corrections to the patient's identity (newest first)",
+    )

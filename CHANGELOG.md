@@ -15,9 +15,19 @@ How a version is published: [QA & PR Workflow § Releases](docs/development/qa-p
   documentation and in force since 2026-12-17.
 - [Deleting a Patient](docs/compliance/patient-deletion.md): how an operator deletes a patient by
   hand from the database and the FHIR store, and what is left. There is still no API for it.
+- **Correcting an identity:** `POST /patients/identity-correction` corrects the names, date of birth,
+  sex or document of a stored patient, which a sync never changes. Only the `org_admin` of the
+  organization that registered the patient, with a mandatory reason; who, when, why and the values
+  before and after are kept. Adds migration `0016`. See
+  [Correcting a Patient's Identity](docs/compliance/identity-correction.md).
 
 ### Fixed
 
+- **Latest RDA-Paciente:** an allergy, condition or medication added and then removed (or the other
+  way round) left the FHIR store with the wrong document as the latest one. Each change is now a new
+  document. A change to data the RDA does not carry (weight, height, blood type, guardians, street…)
+  no longer sends a copy. Adds migration `0015`; each patient gets one more RDA-Paciente in its next
+  sync.
 - **Discharge in the RDA:** «alta médica» was sent with the code the guide gives to «referido a otra
   institución», and «remitido» with that of «derivado a otro servicio». Each option is now sent as
   what it means. RDA bundles already stored keep the wrong code.
