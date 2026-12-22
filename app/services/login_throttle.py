@@ -30,6 +30,7 @@ import math
 from datetime import datetime, timedelta, timezone
 
 from fastapi import status
+from sqlalchemy import delete, select
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.orm import Session
 
@@ -123,11 +124,26 @@ def reserve_attempt(db: Session, email: str) -> None:
             key[:8],
         )
 
-    # Forget streaks that ended long ago, so the table stays small.
-    db.query(LoginFailure).filter(
-        LoginFailure.last_failure_at < now - window,
-        (LoginFailure.blocked_until.is_(None)) | (LoginFailure.blocked_until < now),
-    ).delete(synchronize_session=False)
+    # Forget streaks that ended long ago, so the table stays small. This
+    # account's row is written first and left out: the session does not
+    # autoflush, so the DELETE saw its old dates, removed it and made the
+    # UPDATE fail. Rows another sign-in holds are skipped, because waiting for
+    # them made simultaneous sign-ins deadlock.
+    db.flush()
+    stale = (
+        select(LoginFailure.key)
+        .where(
+            LoginFailure.key != key,
+            LoginFailure.last_failure_at < now - window,
+            (LoginFailure.blocked_until.is_(None)) | (LoginFailure.blocked_until < now),
+        )
+        .with_for_update(skip_locked=True)
+    )
+    db.execute(
+        delete(LoginFailure)
+        .where(LoginFailure.key.in_(stale))
+        .execution_options(synchronize_session=False)
+    )
     db.commit()
 
 

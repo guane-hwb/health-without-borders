@@ -9,12 +9,13 @@ refreshes and logouts).
 """
 import threading
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from tests.api.v1.test_patients import MOCK_PATIENT_PAYLOAD
-from tests.integration.conftest import PASSWORD, login
+from tests.integration.conftest import PASSWORD, login, make_user
 
 INFO = MOCK_PATIENT_PAYLOAD["patientInfo"]
 SEARCH = {
@@ -28,6 +29,12 @@ def _register(api, staff):
     doc = staff["tokens"]["doc_a"]
     response = api.post("/api/v1/patients/sync", headers=doc["headers"], json=deepcopy(MOCK_PATIENT_PAYLOAD))
     assert response.status_code == 201
+
+
+def _sign_in(api, email, password):
+    return api.post(
+        "/api/v1/login/access-token", data={"username": email, "password": password}
+    ).status_code
 
 
 def _me(api, tokens):
@@ -219,3 +226,38 @@ def test_a_burst_of_guesses_gets_no_more_evaluations_than_the_limit(api, staff, 
         + [429] * (12 - settings.LOGIN_FAILURES_BEFORE_DELAY)
     )
     assert {r.json()["code"] for r in responses if r.status_code == 429} == {"login_paused"}
+
+
+def test_simultaneous_sign_ins_after_old_failures_neither_fail_nor_deadlock(api, db, staff):
+    """be-22dic26-login-500-tras-fallo-antiguo: 8 accounts, each with a streak out of the window."""
+    from app.core.config import settings
+    from app.core.rate_limit import limiter
+    from app.db.models import LoginFailure, UserRole
+    from app.services.login_throttle import account_key
+
+    emails = [f"persona{i}@a.org" for i in range(8)]
+    for email in emails:
+        make_user(db, staff["ids"]["org_a"], email, UserRole.nurse)
+    old = datetime.now(timezone.utc) - timedelta(seconds=settings.LOGIN_FAILURE_WINDOW_SECONDS + 60)
+
+    for _ in range(3):
+        limiter.reset()  # the limit per address is not what is under test
+        db.add_all([
+            LoginFailure(key=account_key(email), failures=1, first_failure_at=old, last_failure_at=old)
+            for email in emails
+        ])
+        db.commit()
+
+        barrier = threading.Barrier(len(emails))
+        answers = []
+
+        def sign_in(email):
+            barrier.wait()
+            answers.append(_sign_in(api, email, PASSWORD))
+
+        threads = [threading.Thread(target=sign_in, args=(email,)) for email in emails]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert answers == [200] * len(emails)
