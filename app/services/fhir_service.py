@@ -410,9 +410,16 @@ def _location_seat(provider) -> str:
     return provider.locationSeatCode or f"{provider.repsCode}-01"
 
 
-def rda_paciente_bundle_id(patient_id: str, background_hash: str) -> str:
-    """The same patient with the same background is the same document."""
-    return _fhir_id("Bundle", "rda-paciente", patient_id, background_hash)
+def rda_paciente_bundle_id(patient_id: str, background_hash: str, seq: int = 0) -> str:
+    """
+    The same background sent again before the Store accepted it is the same
+    document. ``seq`` counts the ones accepted: without it, removing an allergy
+    added by mistake gave the id of the first document, the Store kept that one
+    and its latest RDA still had the allergy. The first keeps the id it had
+    before ``seq`` existed.
+    """
+    sent_before = [str(seq)] if seq else []
+    return _fhir_id("Bundle", "rda-paciente", patient_id, background_hash, *sent_before)
 
 
 def rda_consulta_bundle_id(encounter_identifier: str) -> str:
@@ -1159,14 +1166,17 @@ def _build_attendance_allowance(incap: IncapacityInfo, patient_id: str,
 # BUNDLE BUILDERS — RDA-Paciente
 # ============================================================================
 
-def build_rda_paciente(patient: PatientFullRecord, background_hash: str = "") -> Dict[str, Any]:
+def build_rda_paciente(
+    patient: PatientFullRecord, background_hash: str = "", seq: int = 0
+) -> Dict[str, Any]:
     """
     RDA-Paciente: Composition type LOINC 102089-0.
     Matches Postman "enviar-rda-paciente" field by field.
 
     ``background_hash`` (patient_service.compute_background_hash of the stored
-    record) is part of the bundle id: re-sending the same background is the
-    same document, a changed background is a new one.
+    record) and ``seq`` (RDA-Paciente bundles accepted so far) are the bundle
+    id: re-sending the same background is the same document, a changed
+    background is a new one.
     """
     logger.debug("Building RDA-Paciente for patient %s", safe_patient_ref(patient.patientId))
 
@@ -1284,7 +1294,7 @@ def build_rda_paciente(patient: PatientFullRecord, background_hash: str = "") ->
         }]
 
     bundle = _build_bundle_shell(
-        bundle_id=rda_paciente_bundle_id(patient.patientId, background_hash),
+        bundle_id=rda_paciente_bundle_id(patient.patientId, background_hash, seq),
         profile=PROFILE_BUNDLE_PATIENT,
         timestamp=now, composition_entry=composition, resource_entries=entries)
 
@@ -1504,6 +1514,7 @@ def convert_to_fhir_rda(
     rda_paciente_already_sent: bool = False,
     background_data_changed: bool = False,
     background_hash: str = "",
+    rda_paciente_seq: int = 0,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """
     Generates only the FHIR RDA bundles that need to be sent.
@@ -1534,6 +1545,7 @@ def convert_to_fhir_rda(
         background_data_changed: Whether the background data hash changed.
         background_hash: Hash of the stored background; part of the
             RDA-Paciente bundle id.
+        rda_paciente_seq: RDA-Paciente bundles accepted so far; also part of it.
 
     Returns:
         Tuple of (list of FHIR bundles, list of NEW encounter IDs that were bundled).
@@ -1559,7 +1571,7 @@ def convert_to_fhir_rda(
     )
 
     if needs_rda_paciente:
-        bundles.append(build_rda_paciente(patient, background_hash))
+        bundles.append(build_rda_paciente(patient, background_hash, rda_paciente_seq))
         if background_data_changed and rda_paciente_already_sent:
             logger.info(
                 "Background data changed for patient %s — regenerating RDA-Paciente",

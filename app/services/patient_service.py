@@ -95,8 +95,15 @@ class DuplicateIdentityError(Exception):
 # Background data hash computation
 # ---------------------------------------------------------------------------
 
-#: patientInfo fields stored and returned to the app but absent from the RDA.
-_NOT_IN_RDA_PACIENTE = frozenset({"ethnicCommunity", "isBloodTypeCertified", "muac"})
+#: Fields stored and returned to the app but absent from the RDA-Paciente, so a
+#: change in them alone does not send another copy of the same document.
+_NOT_IN_RDA_PACIENTE = frozenset({
+    "ethnicCommunity", "isBloodTypeCertified", "muac", "weight", "height", "bloodType",
+    "nationalityName",
+})
+_ADDRESS_NOT_IN_RDA = frozenset({"street", "state", "zipCode"})
+_BACKGROUND_NOT_IN_RDA = frozenset({"personalHistory", "familyHistoryNotes"})
+_ALLERGY_NOT_IN_RDA = frozenset({"reaction", "notes"})
 
 
 _DEVICE_UID_INDEX = "ix_patients_device_uid"
@@ -157,23 +164,8 @@ def mirror_columns(record: dict) -> dict:
     }
 
 
-def _guardian_for_hash(guardian):
-    """
-    The guardian as the hash sees it. Fields added later must not change the
-    hash of a record that does not use them, or every patient's RDA-Paciente
-    would be resent once:
-
-    - the consent's policyVersion is not in the RDA, so it is always left out;
-    - relationshipOther is (Patient.contact), so it counts only when set.
-    """
-    if not isinstance(guardian, dict):
-        return guardian
-    if guardian.get("relationshipOther") is None:
-        guardian = {k: v for k, v in guardian.items() if k != "relationshipOther"}
-    if isinstance(guardian.get("consent"), dict):
-        consent = {k: v for k, v in guardian["consent"].items() if k != "policyVersion"}
-        guardian = {**guardian, "consent": consent}
-    return guardian
+def _without(value: Any, names: frozenset[str]) -> Any:
+    return {k: v for k, v in value.items() if k not in names} if isinstance(value, dict) else value
 
 
 def compute_background_hash(record: dict) -> str:
@@ -187,27 +179,19 @@ def compute_background_hash(record: dict) -> str:
 
     Fields included:
       - patientInfo (demographics, identification)
-      - guardianInfo / guardian2Info
-      - backgroundHistory (chronic conditions, family history, medications, etc.)
+      - backgroundHistory (chronic conditions, family history, medications)
       - allergies
 
-    NOTE: medications are part of backgroundHistory.medications, so they are
-    already covered by the "backgroundHistory" field below. (A previous version
-    referenced a non-existent top-level "medications" key, which always resolved
-    to None and added nothing to the hash.)
+    What the document does not carry is left out (the ``_..._NOT_IN_RDA``
+    sets, and the guardians): a change there would only send it again.
     """
-    patient_info = record.get("patientInfo")
-    if isinstance(patient_info, dict):
-        # Not part of the RDA-Paciente bundle. Leaving it out also keeps every
-        # stored hash valid now that the field exists, so adding it did not
-        # resend an RDA-Paciente for every patient.
-        patient_info = {k: v for k, v in patient_info.items() if k not in _NOT_IN_RDA_PACIENTE}
+    patient_info = _without(record.get("patientInfo"), _NOT_IN_RDA_PACIENTE)
+    if isinstance(patient_info, dict) and "address" in patient_info:
+        patient_info["address"] = _without(patient_info["address"], _ADDRESS_NOT_IN_RDA)
     background_fields = {
         "patientInfo": patient_info,
-        "guardianInfo": _guardian_for_hash(record.get("guardianInfo")),
-        "guardian2Info": _guardian_for_hash(record.get("guardian2Info")),
-        "backgroundHistory": record.get("backgroundHistory"),
-        "allergies": record.get("allergies"),
+        "backgroundHistory": _without(record.get("backgroundHistory"), _BACKGROUND_NOT_IN_RDA),
+        "allergies": [_without(a, _ALLERGY_NOT_IN_RDA) for a in record.get("allergies") or []],
     }
     # Deterministic serialization — sort keys so field order doesn't
     # cause false positives.
@@ -923,7 +907,7 @@ def claim_fhir_delivery(
     db: Session,
     patient_id: str,
     now: Optional[datetime] = None,
-) -> Optional[tuple[list[str], Optional[str], bool]]:
+) -> Optional[tuple[list[str], Optional[str], bool, int]]:
     """
     Take the right to send this patient's RDA bundles, or None if another
     /sync holds it.
@@ -936,7 +920,8 @@ def claim_fhir_delivery(
     It expires after FHIR_DELIVERY_CLAIM_SECONDS, so a request that dies while
     sending does not hold it.
 
-    Returns (synced_encounter_ids, background_data_hash, rda_paciente_sent).
+    Returns (synced_encounter_ids, background_data_hash, rda_paciente_sent,
+    rda_paciente_seq).
     """
     now = now or datetime.now(timezone.utc)
     patient = db.query(Patient).filter(Patient.id == patient_id).with_for_update().one()
@@ -951,6 +936,7 @@ def claim_fhir_delivery(
         list(patient.synced_encounter_ids or []),
         patient.background_data_hash,
         bool(patient.rda_paciente_sent),
+        patient.rda_paciente_seq,
     )
     db.commit()
     return state
@@ -962,6 +948,7 @@ def record_fhir_delivery(
     accepted_encounter_ids: list[str],
     sent_background_hash: Optional[str],
     release_claim: bool = False,
+    rda_paciente_unconfirmed: bool = False,
 ) -> None:
     """
     Record what the FHIR Store accepted, bundle by bundle.
@@ -974,6 +961,12 @@ def record_fhir_delivery(
 
     ``release_claim`` gives back the claim taken by claim_fhir_delivery, in the
     same transaction, so the next /sync sees what this one delivered.
+
+    ``rda_paciente_unconfirmed`` says an RDA-Paciente was sent and not
+    accepted. The FHIR Store may hold it all the same (its answer was lost), so
+    the last hash is no longer known to be what the Store shows: it is
+    forgotten and the next /sync sends the background again, even if it went
+    back to what it was before.
     """
     if not accepted_encounter_ids and sent_background_hash is None and not release_claim:
         return
@@ -987,6 +980,9 @@ def record_fhir_delivery(
     if sent_background_hash is not None:
         patient.rda_paciente_sent = True
         patient.background_data_hash = sent_background_hash
+        patient.rda_paciente_seq += 1
+    elif rda_paciente_unconfirmed:
+        patient.background_data_hash = None
     db.commit()
 
 

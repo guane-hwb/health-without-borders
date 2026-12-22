@@ -187,6 +187,14 @@ class Patient(Base):
         comment="Whether the RDA-Paciente bundle has been sent at least once"
     )
 
+    rda_paciente_seq: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0"),
+        comment=(
+            "RDA-Paciente bundles the FHIR Store has accepted; part of the next "
+            "one's id, so a background that returns to an earlier state is a new document"
+        ),
+    )
+
     fhir_delivery_claimed_until: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True,
         comment=(

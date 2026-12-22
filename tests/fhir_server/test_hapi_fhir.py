@@ -92,3 +92,34 @@ def test_a_bundle_stored_with_the_old_identifier_system_is_not_duplicated():
 
     assert _stored(old)["total"] == 1
     assert _stored(new)["total"] == 0
+
+
+def test_the_latest_document_does_not_keep_an_allergy_added_by_mistake(client, monkeypatch):
+    """be-22dic26-rda-no-refleja-una-alergia-revertida, on a real conditional create."""
+    backend = FHIRRestBackend(base_url=FHIR_SERVER_URL)
+    sent: list[dict] = []
+    deliver = backend.send_bundle
+
+    def recording(bundle: dict):
+        sent.append(bundle)
+        return deliver(bundle)
+
+    monkeypatch.setattr(backend, "send_bundle", recording)
+    monkeypatch.setattr("app.api.v1.endpoints.patients.fhir_backend", backend)
+    payload = {**_unique_payload(), "medicalHistory": []}
+
+    _override_doctor()
+    try:
+        for version, allergies in enumerate(([], [{"category": "01", "allergen": "Penicilina"}], [])):
+            response = client.post("/api/v1/patients/sync", json={
+                **payload, "allergies": allergies, "baseVersion": version or None,
+            })
+            assert response.json()["fhir_status"] == "success"
+    finally:
+        _clear_overrides()
+
+    assert len({bundle["identifier"]["value"] for bundle in sent}) == 3
+    latest = _stored(sent[-1])
+    assert latest["total"] == 1
+    kinds = [e["resource"]["resourceType"] for e in latest["entry"][0]["resource"]["entry"]]
+    assert "AllergyIntolerance" not in kinds
